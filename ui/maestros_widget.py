@@ -15,6 +15,7 @@ from database import SessionLocal
 from models.cliente import Cliente
 from models.proveedor import Proveedor
 from models.categoria import Categoria
+from ui.styles import normalizar_botones, igualar_fila
 
 
 def _build_crud_tab(session, Modelo, campos: list, titulo: str):
@@ -82,7 +83,8 @@ def _build_crud_tab(session, Modelo, campos: list, titulo: str):
 
     buscar_input = QLineEdit()
     buscar_input.setPlaceholderText("🔍 Buscar...")
-    buscar_input.setFixedWidth(220)
+    buscar_input.setMinimumWidth(150)
+    buscar_input.setMaximumWidth(260)
     buscar_input.textChanged.connect(cargar)
     hdr.addWidget(buscar_input)
 
@@ -117,6 +119,9 @@ def _build_crud_tab(session, Modelo, campos: list, titulo: str):
     lay.addLayout(btn_row)
 
     cargar()
+    normalizar_botones(tab)
+    igualar_fila(btn_row, btn_ed, btn_del, tipo="standard",
+                 colores=("standard", "danger"), max_ancho=180)
     return tab, cargar
 
 
@@ -132,6 +137,9 @@ class _SimpleDialog(QDialog):
         self.setWindowTitle(f"{'Editar' if registro else 'Nuevo'} {titulo}")
         self.setMinimumWidth(400)
         self._build_ui()
+        normalizar_botones(self)
+        igualar_fila(self._btn_row, self._btn_cancel, self._btn_save,
+                     colores=("standard", "success"), max_ancho=200)
 
     def _build_ui(self):
         lay = QFormLayout(self)
@@ -147,6 +155,7 @@ class _SimpleDialog(QDialog):
             self.inputs[attr] = inp
 
         btn_row = QHBoxLayout()
+        btn_row.addStretch()
         btn_cancel = QPushButton("Cancelar")
         btn_cancel.clicked.connect(self.reject)
         btn_row.addWidget(btn_cancel)
@@ -155,6 +164,7 @@ class _SimpleDialog(QDialog):
         btn_save.setObjectName("btn_primary")
         btn_save.clicked.connect(self._guardar)
         btn_row.addWidget(btn_save)
+        self._btn_row, self._btn_cancel, self._btn_save = btn_row, btn_cancel, btn_save
 
         lay.addRow("", btn_row)
 
