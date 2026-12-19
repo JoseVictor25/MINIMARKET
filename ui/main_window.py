@@ -17,7 +17,7 @@ from PyQt5.QtGui import QFont, QIcon, QPixmap
 
 from config import APP_NAME, APP_VERSION, DB_PATH
 from models.usuario import Usuario
-from services.ticket_service import respaldar_base_de_datos
+from services.ticket_service import respaldar_base_de_datos, respaldar_automatico
 from services.inventario_service import productos_con_stock_bajo, contar_productos_stock_bajo
 from database import SessionLocal
 from ui.styles import PALETTE, normalizar_botones, igualar_fila
@@ -653,6 +653,18 @@ class MainWindow(QMainWindow):
                     w.close()
                 except Exception:
                     pass
+
+        # Respaldo automático al cerrar la aplicación (usa la API de SQLite,
+        # por lo que incluye los cambios pendientes en el WAL).
+        try:
+            respaldar_automatico()
+        except Exception as e:
+            if self.isVisible():
+                QMessageBox.warning(
+                    self,
+                    "Respaldo automático",
+                    f"No se pudo crear el respaldo automático al cerrar:\n{e}",
+                )
 
         QApplication.instance().quit()
         event.accept()

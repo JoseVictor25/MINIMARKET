@@ -30,6 +30,7 @@ from services.caja_service import (
     CajaYaAbiertaError,
 )
 from services.print_service import imprimir_layout
+from services.ticket_service import respaldar_automatico
 from config import CURRENCY, APP_NAME
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
 
@@ -1367,6 +1368,15 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
 
             self.cierre_completado = True
 
+            # Respaldo automático de la base al cerrar la caja. Un fallo del
+            # respaldo no invalida el cierre ya confirmado, pero se avisa.
+            respaldo_msg = "• Respaldo automático creado correctamente."
+            try:
+                respaldo_path = respaldar_automatico()
+                respaldo_msg = f"• Respaldo automático: {respaldo_path.name}"
+            except Exception as e:
+                respaldo_msg = f"• Advertencia: no se pudo crear el respaldo automático ({e})."
+
             # Abrir comprobante
             if pdf_path and Path(pdf_path).exists():
                 try:
@@ -1381,7 +1391,8 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
                 f"• Cajero: {cajero}\n"
                 f"• Turno: {turno}\n"
                 f"• Efectivo Registrado: {CURRENCY} {monto_fisico:.2f}\n"
-                f"• Comprobante de arqueo generado exitosamente."
+                f"• Comprobante de arqueo generado exitosamente.\n"
+                f"{respaldo_msg}"
             )
             self.accept()
         except Exception as e:

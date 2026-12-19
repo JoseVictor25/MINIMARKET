@@ -320,19 +320,66 @@ def generar_ticket_pdf(venta: Venta, destino: Path | None = None) -> Path:
 
 def respaldar_base_de_datos(db_path: Path, destino_dir: Path | None = None) -> Path:
     """
-    Copia el archivo .db con fecha en el nombre.
+    Crea una copia consistente de la base SQLite con la API de respaldo.
+
+    Usa ``sqlite3.Connection.backup`` en lugar de copiar el archivo: así el
+    respaldo incluye los cambios que todavía están en el archivo WAL
+    (minimarket.db-wal) y no se corrompe si hay escrituras en curso.
 
     :param db_path:     Ruta del archivo minimarket.db.
     :param destino_dir: Carpeta destino. Si None, usa la misma carpeta que db_path.
     :returns:           Ruta del archivo de respaldo creado.
     """
-    import shutil
+    import sqlite3
+
+    db_path = Path(db_path)
+    if not db_path.exists():
+        raise FileNotFoundError(f"No existe la base de datos a respaldar: {db_path}")
 
     if destino_dir is None:
         destino_dir = db_path.parent
-
+    destino_dir = Path(destino_dir)
     destino_dir.mkdir(parents=True, exist_ok=True)
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     destino = destino_dir / f"minimarket_backup_{stamp}.db"
-    shutil.copy2(str(db_path), str(destino))
+    contador = 1
+    while destino.exists():
+        destino = destino_dir / f"minimarket_backup_{stamp}_{contador}.db"
+        contador += 1
+
+    conexion_origen = sqlite3.connect(str(db_path))
+    try:
+        conexion_destino = sqlite3.connect(str(destino))
+        try:
+            conexion_origen.backup(conexion_destino)
+        finally:
+            conexion_destino.close()
+    except Exception:
+        # No dejar un archivo de respaldo incompleto si la copia falla.
+        try:
+            destino.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    finally:
+        conexion_origen.close()
+
     return destino
+
+
+def respaldar_automatico(
+    db_path: Path | None = None,
+    destino_dir: Path | None = None,
+) -> Path:
+    """
+    Respaldo automático en la carpeta ``respaldos`` junto al sistema.
+
+    Se invoca al cerrar caja y al cerrar la aplicación. Permite pasar rutas
+    explícitas para las pruebas sin tocar la base real.
+    """
+    from config import BACKUPS_DIR, DB_PATH
+
+    origen = Path(db_path) if db_path is not None else Path(DB_PATH)
+    destino = Path(destino_dir) if destino_dir is not None else Path(BACKUPS_DIR)
+    return respaldar_base_de_datos(origen, destino)
