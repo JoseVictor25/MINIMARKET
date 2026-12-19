@@ -5,17 +5,18 @@ from __future__ import annotations
 
 import re
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
-from sqlalchemy.orm import Session
+from sqlalchemy import func
+from sqlalchemy.orm import Session, joinedload
 from reportlab.lib.units import mm
 
 from config import APP_NAME, CURRENCY
 from models.caja import SesionCaja
-from models.venta import Venta
+from models.venta import DetalleVenta, Venta
 from services.ticket_service import TicketLayout
 
 if TYPE_CHECKING:
@@ -134,13 +135,34 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
     """
     Calcula los totales y desglose de formas de pago para una sesión de caja.
     """
-    sesion = session.get(SesionCaja, sesion_caja_id)
+    sesion = (
+        session.query(SesionCaja)
+        .options(joinedload(SesionCaja.usuario))
+        .filter(SesionCaja.id == sesion_caja_id)
+        .one_or_none()
+    )
     if not sesion:
         raise ValueError(f"No existe sesión de caja #{sesion_caja_id}")
 
-    ventas = (
-        session.query(Venta)
-        .filter(Venta.sesion_caja_id == sesion_caja_id, Venta.estado == Venta.ESTADO_COMPLETADA)
+    filtro = (
+        Venta.sesion_caja_id == sesion_caja_id,
+        Venta.estado == Venta.ESTADO_COMPLETADA,
+    )
+    metodo_expr = func.lower(func.coalesce(Venta.metodo_pago, ""))
+    total_expr = func.coalesce(
+        func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c), 0
+    )
+
+    grupos = (
+        session.query(
+            metodo_expr.label("metodo"),
+            func.count(func.distinct(Venta.id)).label("transacciones"),
+            total_expr.label("total_num"),
+        )
+        .select_from(Venta)
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .filter(*filtro)
+        .group_by(metodo_expr)
         .all()
     )
 
@@ -148,31 +170,53 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
     ventas_qr = Decimal("0.00")
     ventas_tarjeta = Decimal("0.00")
     ventas_otros = Decimal("0.00")
+    cantidad_ventas = 0
 
-    for v in ventas:
-        metodo = (v.metodo_pago or "").lower()
+    for metodo, transacciones, total_num in grupos:
+        cantidad_ventas += int(transacciones or 0)
+        monto = Decimal(int(total_num or 0)) / Decimal(100000)
         if metodo == "efectivo":
-            ventas_efectivo += v.total_bs
+            ventas_efectivo += monto
         elif metodo == "qr":
-            ventas_qr += v.total_bs
+            ventas_qr += monto
         elif metodo == "tarjeta":
-            ventas_tarjeta += v.total_bs
+            ventas_tarjeta += monto
         elif metodo == "mixto":
-            # Desglosar observación: Pago Mixto: QR Bs XX.XX + Efectivo Bs YY.YY
-            obs = v.observacion or ""
-            match = re.search(r"QR Bs\s*([\d\.]+)\s*\+\s*Efectivo Bs\s*([\d\.]+)", obs, re.IGNORECASE)
-            if match:
-                try:
-                    q_val = Decimal(match.group(1))
-                    e_val = Decimal(match.group(2))
-                    ventas_qr += q_val
-                    ventas_efectivo += e_val
-                except Exception:
-                    ventas_efectivo += v.total_bs
-            else:
-                ventas_efectivo += v.total_bs
+            pass  # Se desglosa por observación en la consulta siguiente.
         else:
-            ventas_otros += v.total_bs
+            ventas_otros += monto
+
+    filas_mixtas = (
+        session.query(
+            Venta.id,
+            Venta.observacion,
+            func.coalesce(
+                func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
+                0,
+            ),
+        )
+        .select_from(Venta)
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .filter(*filtro, func.lower(Venta.metodo_pago) == "mixto")
+        .group_by(Venta.id, Venta.observacion)
+        .all()
+    )
+
+    for _venta_id, observacion, total_num in filas_mixtas:
+        subtotal = Decimal(int(total_num or 0)) / Decimal(100000)
+        obs = observacion or ""
+        # Desglosar observación: Pago Mixto: QR Bs XX.XX + Efectivo Bs YY.YY
+        match = re.search(r"QR Bs\s*([\d\.]+)\s*\+\s*Efectivo Bs\s*([\d\.]+)", obs, re.IGNORECASE)
+        if match:
+            try:
+                q_val = Decimal(match.group(1))
+                e_val = Decimal(match.group(2))
+                ventas_qr += q_val
+                ventas_efectivo += e_val
+            except (InvalidOperation, ValueError):
+                ventas_efectivo += subtotal
+        else:
+            ventas_efectivo += subtotal
 
     total_ventas = ventas_efectivo + ventas_qr + ventas_tarjeta + ventas_otros
     base_inicial = sesion.monto_inicial_bs
@@ -194,7 +238,7 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
         "ventas_otros": ventas_otros,
         "total_ventas": total_ventas,
         "total_efectivo_esperado": total_efectivo_esperado,
-        "cantidad_ventas": len(ventas),
+        "cantidad_ventas": cantidad_ventas,
     }
 
 

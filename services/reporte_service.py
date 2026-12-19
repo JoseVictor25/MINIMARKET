@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session, joinedload
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -38,6 +39,39 @@ def _parse_mixto(obs: str | None) -> tuple[Decimal, Decimal]:
     return Decimal("0.00"), Decimal("0.00")
 
 
+# Escalas de los enteros guardados en la base: los montos se dividen una sola
+# vez a Bolivianos para que coincidan exactamente con el total del ticket.
+_DENOMINADOR_MONTOS = Decimal(100000)   # milésimas × centavos
+_DENOMINADOR_CANTIDADES = Decimal(1000)  # milésimas de unidad
+
+
+def _monto_desde_entero(valor: int | None) -> Decimal:
+    return Decimal(int(valor or 0)) / _DENOMINADOR_MONTOS
+
+
+def _cantidad_desde_entero(valor: int | None) -> Decimal:
+    return Decimal(int(valor or 0)) / _DENOMINADOR_CANTIDADES
+
+
+def _query_ventas_completadas(
+    session: Session,
+    fecha_inicio: datetime,
+    fecha_fin: datetime,
+    usuario_id: int | None = None,
+    columnas: list | tuple | None = None,
+):
+    """Consulta base compartida por los reportes: ventas completadas del período."""
+    query = session.query(*(columnas or (Venta,))).select_from(Venta)
+    query = query.filter(
+        Venta.fecha >= fecha_inicio,
+        Venta.fecha <= fecha_fin,
+        Venta.estado == Venta.ESTADO_COMPLETADA,
+    )
+    if usuario_id:
+        query = query.filter(Venta.usuario_id == usuario_id)
+    return query
+
+
 def obtener_metricas_generales(
     session: Session,
     fecha_inicio: datetime,
@@ -45,29 +79,38 @@ def obtener_metricas_generales(
     usuario_id: int | None = None,
 ) -> dict:
     """Calcula las métricas e indicadores clave de rendimiento (KPIs) en el período."""
-    query = (
-        session.query(Venta)
-        .filter(Venta.fecha >= fecha_inicio, Venta.fecha <= fecha_fin)
-        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+    total_num, costo_num, unidades_m, cant_transacciones = (
+        _query_ventas_completadas(
+            session,
+            fecha_inicio,
+            fecha_fin,
+            usuario_id,
+            columnas=[
+                func.coalesce(
+                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
+                    0,
+                ),
+                func.coalesce(
+                    func.sum(
+                        DetalleVenta._cantidad_m
+                        * func.coalesce(Producto._precio_compra_c, 0)
+                    ),
+                    0,
+                ),
+                func.coalesce(func.sum(DetalleVenta._cantidad_m), 0),
+                func.count(func.distinct(Venta.id)),
+            ],
+        )
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .outerjoin(Producto, Producto.id == DetalleVenta.producto_id)
+        .one()
     )
-    if usuario_id:
-        query = query.filter(Venta.usuario_id == usuario_id)
 
-    ventas = query.all()
+    total_ventas = _monto_desde_entero(total_num)
+    costo_total = _monto_desde_entero(costo_num)
+    unidades_vendidas = _cantidad_desde_entero(unidades_m)
+    cant_transacciones = int(cant_transacciones or 0)
 
-    total_ventas = Decimal("0.00")
-    costo_total = Decimal("0.00")
-    unidades_vendidas = Decimal("0.00")
-
-    for v in ventas:
-        total_ventas += v.total_bs
-        for d in v.detalles:
-            cant = d.cantidad
-            unidades_vendidas += cant
-            p_compra = d.producto.precio_compra_bs if d.producto else Decimal("0.00")
-            costo_total += cant * p_compra
-
-    cant_transacciones = len(ventas)
     ticket_promedio = (total_ventas / cant_transacciones) if cant_transacciones > 0 else Decimal("0.00")
     ganancia_estimada = total_ventas - costo_total
     margen_porcentaje = (ganancia_estimada / total_ventas * Decimal("100.00")) if total_ventas > Decimal("0.00") else Decimal("0.00")
@@ -93,35 +136,39 @@ def obtener_ventas_cronologicas(
     Agrupa ventas por fecha (o por hora si el rango es del mismo día)
     para alimentar gráficos o barras de tendencia.
     """
-    query = (
-        session.query(Venta)
-        .filter(Venta.fecha >= fecha_inicio, Venta.fecha <= fecha_fin)
-        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
-    )
-    if usuario_id:
-        query = query.filter(Venta.usuario_id == usuario_id)
-
-    ventas = query.order_by(Venta.fecha.asc()).all()
-
     mismo_dia = (fecha_inicio.date() == fecha_fin.date())
-    agrupado: dict[str, dict] = {}
+    formato = "%H:00" if mismo_dia else "%d/%m"
+    clave_expr = func.strftime(formato, Venta.fecha)
 
-    for v in ventas:
-        if mismo_dia:
-            clave = v.fecha.strftime("%H:00")
-        else:
-            clave = v.fecha.strftime("%d/%m")
+    filas = (
+        _query_ventas_completadas(
+            session,
+            fecha_inicio,
+            fecha_fin,
+            usuario_id,
+            columnas=[
+                clave_expr.label("clave"),
+                func.count(func.distinct(Venta.id)),
+                func.coalesce(
+                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
+                    0,
+                ),
+            ],
+        )
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .group_by(clave_expr)
+        .order_by(func.min(Venta.fecha))
+        .all()
+    )
 
-        if clave not in agrupado:
-            agrupado[clave] = {
-                "label": clave,
-                "total": Decimal("0.00"),
-                "cantidad": 0,
-            }
-        agrupado[clave]["total"] += v.total_bs
-        agrupado[clave]["cantidad"] += 1
-
-    return list(agrupado.values())
+    return [
+        {
+            "label": clave,
+            "total": _monto_desde_entero(total_num),
+            "cantidad": int(cantidad or 0),
+        }
+        for clave, cantidad, total_num in filas
+    ]
 
 
 def obtener_top_productos(
@@ -132,44 +179,56 @@ def obtener_top_productos(
     usuario_id: int | None = None,
 ) -> list[dict]:
     """Retorna los productos con mayor recaudación y unidades vendidas en el período."""
-    query = (
-        session.query(Venta)
-        .filter(Venta.fecha >= fecha_inicio, Venta.fecha <= fecha_fin)
-        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+    total_expr = func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c)
+    costo_expr = func.sum(
+        DetalleVenta._cantidad_m * func.coalesce(Producto._precio_compra_c, 0)
     )
-    if usuario_id:
-        query = query.filter(Venta.usuario_id == usuario_id)
 
-    ventas = query.all()
-    conteo: dict[int, dict] = {}
+    filas = (
+        _query_ventas_completadas(
+            session,
+            fecha_inicio,
+            fecha_fin,
+            usuario_id,
+            columnas=[
+                DetalleVenta.producto_id,
+                Producto.codigo_barras,
+                Producto.descripcion,
+                Categoria.nombre,
+                func.sum(DetalleVenta._cantidad_m),
+                total_expr,
+                costo_expr,
+            ],
+        )
+        .join(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .outerjoin(Producto, Producto.id == DetalleVenta.producto_id)
+        .outerjoin(Categoria, Categoria.id == Producto.categoria_id)
+        .group_by(
+            DetalleVenta.producto_id,
+            Producto.codigo_barras,
+            Producto.descripcion,
+            Categoria.nombre,
+        )
+        .order_by(total_expr.desc())
+        .limit(limite)
+        .all()
+    )
 
-    for v in ventas:
-        for d in v.detalles:
-            pid = d.producto_id
-            cant = d.cantidad
-            subt = d.subtotal_bs
-            costo = cant * (d.producto.precio_compra_bs if d.producto else Decimal("0.00"))
-
-            if pid not in conteo:
-                p = d.producto
-                conteo[pid] = {
-                    "producto_id": pid,
-                    "codigo": p.codigo_barras if p else "-",
-                    "descripcion": p.descripcion if p else "Producto Eliminado",
-                    "categoria": p.categoria.nombre if (p and p.categoria) else "General",
-                    "cantidad": Decimal("0.00"),
-                    "total": Decimal("0.00"),
-                    "costo": Decimal("0.00"),
-                    "ganancia": Decimal("0.00"),
-                }
-            conteo[pid]["cantidad"] += cant
-            conteo[pid]["total"] += subt
-            conteo[pid]["costo"] += costo
-            conteo[pid]["ganancia"] += (subt - costo)
-
-    lista = list(conteo.values())
-    lista.sort(key=lambda x: x["total"], reverse=True)
-    return lista[:limite]
+    resultado = []
+    for pid, codigo, descripcion, categoria, cant_m, total_num, costo_num in filas:
+        total = _monto_desde_entero(total_num)
+        costo = _monto_desde_entero(costo_num)
+        resultado.append({
+            "producto_id": pid,
+            "codigo": codigo if codigo is not None else "-",
+            "descripcion": descripcion if descripcion is not None else "Producto Eliminado",
+            "categoria": categoria if categoria is not None else "General",
+            "cantidad": _cantidad_desde_entero(cant_m),
+            "total": total,
+            "costo": costo,
+            "ganancia": total - costo,
+        })
+    return resultado
 
 
 def obtener_desglose_metodos_pago(
@@ -179,15 +238,26 @@ def obtener_desglose_metodos_pago(
     usuario_id: int | None = None,
 ) -> list[dict]:
     """Desglosa la recaudación total por método de pago real (desglosando pagos mixtos)."""
-    query = (
-        session.query(Venta)
-        .filter(Venta.fecha >= fecha_inicio, Venta.fecha <= fecha_fin)
-        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+    metodo_expr = func.lower(func.coalesce(Venta.metodo_pago, ""))
+    total_expr = func.coalesce(
+        func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c), 0
     )
-    if usuario_id:
-        query = query.filter(Venta.usuario_id == usuario_id)
-
-    ventas = query.all()
+    grupos = (
+        _query_ventas_completadas(
+            session,
+            fecha_inicio,
+            fecha_fin,
+            usuario_id,
+            columnas=[
+                metodo_expr.label("metodo"),
+                func.count(func.distinct(Venta.id)),
+                total_expr,
+            ],
+        )
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .group_by(metodo_expr)
+        .all()
+    )
 
     totales = {
         "efectivo": {"nombre": "Efectivo", "monto": Decimal("0.00"), "transacciones": 0, "color": "#22c55e"},
@@ -196,35 +266,60 @@ def obtener_desglose_metodos_pago(
         "otros":    {"nombre": "Otros Medios", "monto": Decimal("0.00"), "transacciones": 0, "color": "#f59e0b"},
     }
 
-    total_general = Decimal("0.00")
-
-    for v in ventas:
-        metodo = (v.metodo_pago or "").lower()
-        subt = v.total_bs
-        total_general += subt
+    total_general_num = 0
+    for metodo, transacciones, total_num in grupos:
+        total_general_num += int(total_num or 0)
+        transacciones = int(transacciones or 0)
+        monto = _monto_desde_entero(total_num)
 
         if metodo == "efectivo":
-            totales["efectivo"]["monto"] += subt
-            totales["efectivo"]["transacciones"] += 1
+            totales["efectivo"]["monto"] += monto
+            totales["efectivo"]["transacciones"] += transacciones
         elif metodo == "qr":
-            totales["qr"]["monto"] += subt
-            totales["qr"]["transacciones"] += 1
+            totales["qr"]["monto"] += monto
+            totales["qr"]["transacciones"] += transacciones
         elif metodo == "tarjeta":
-            totales["tarjeta"]["monto"] += subt
-            totales["tarjeta"]["transacciones"] += 1
+            totales["tarjeta"]["monto"] += monto
+            totales["tarjeta"]["transacciones"] += transacciones
         elif metodo == "mixto":
-            mqr, mef = _parse_mixto(v.observacion)
-            if mqr > 0 or mef > 0:
-                totales["qr"]["monto"] += mqr
-                totales["efectivo"]["monto"] += mef
-            else:
-                totales["efectivo"]["monto"] += subt
-            totales["efectivo"]["transacciones"] += 1
-            totales["qr"]["transacciones"] += 1
+            pass  # Se desglosa por observación en la consulta siguiente.
         else:
-            totales["otros"]["monto"] += subt
-            totales["otros"]["transacciones"] += 1
+            totales["otros"]["monto"] += monto
+            totales["otros"]["transacciones"] += transacciones
 
+    filas_mixtas = (
+        _query_ventas_completadas(
+            session,
+            fecha_inicio,
+            fecha_fin,
+            usuario_id,
+            columnas=[
+                Venta.id,
+                Venta.observacion,
+                func.coalesce(
+                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
+                    0,
+                ),
+            ],
+        )
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .filter(func.lower(Venta.metodo_pago) == "mixto")
+        .group_by(Venta.id, Venta.observacion)
+        .all()
+    )
+
+    for _venta_id, observacion, total_num in filas_mixtas:
+        subt = _monto_desde_entero(total_num)
+        mqr, mef = _parse_mixto(observacion)
+        if mqr > 0 or mef > 0:
+            totales["qr"]["monto"] += mqr
+            totales["efectivo"]["monto"] += mef
+        else:
+            totales["efectivo"]["monto"] += subt
+        totales["efectivo"]["transacciones"] += 1
+        totales["qr"]["transacciones"] += 1
+
+    total_general = _monto_desde_entero(total_general_num)
     resultado = []
     for k, info in totales.items():
         m = info["monto"]
@@ -247,38 +342,43 @@ def obtener_rendimiento_cajeros(
     fecha_fin: datetime,
 ) -> list[dict]:
     """Calcula las ventas y desempeño por cada cajero en el período."""
-    ventas = (
-        session.query(Venta)
-        .filter(Venta.fecha >= fecha_inicio, Venta.fecha <= fecha_fin)
-        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+    filas = (
+        _query_ventas_completadas(
+            session,
+            fecha_inicio,
+            fecha_fin,
+            columnas=[
+                Venta.usuario_id,
+                Usuario.nombre_completo,
+                Usuario.username,
+                func.count(func.distinct(Venta.id)),
+                func.coalesce(
+                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
+                    0,
+                ),
+            ],
+        )
+        .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
+        .outerjoin(Usuario, Usuario.id == Venta.usuario_id)
+        .group_by(Venta.usuario_id, Usuario.nombre_completo, Usuario.username)
         .all()
     )
 
-    cajeros: dict[int, dict] = {}
-    total_gral = Decimal("0.00")
-
-    for v in ventas:
-        uid = v.usuario_id
-        tot = v.total_bs
-        total_gral += tot
-
-        if uid not in cajeros:
-            u = v.usuario
-            cajeros[uid] = {
-                "usuario_id": uid,
-                "nombre": u.nombre_completo if u else "Desconocido",
-                "username": u.username if u else "-",
-                "total": Decimal("0.00"),
-                "transacciones": 0,
-            }
-        cajeros[uid]["total"] += tot
-        cajeros[uid]["transacciones"] += 1
-
-    lista = list(cajeros.values())
-    for item in lista:
-        t_cajero = item["total"]
-        item["ticket_promedio"] = (t_cajero / item["transacciones"]) if item["transacciones"] > 0 else Decimal("0.00")
-        item["porcentaje"] = (t_cajero / total_gral * 100) if total_gral > 0 else Decimal("0.00")
+    total_gral_num = sum(int(fila[4] or 0) for fila in filas)
+    total_gral = _monto_desde_entero(total_gral_num)
+    lista = []
+    for uid, nombre, username, transacciones_num, total_num in filas:
+        transacciones = int(transacciones_num or 0)
+        total = _monto_desde_entero(total_num)
+        lista.append({
+            "usuario_id": uid,
+            "nombre": nombre if nombre is not None else "Desconocido",
+            "username": username if username is not None else "-",
+            "total": total,
+            "transacciones": transacciones,
+            "ticket_promedio": (total / transacciones) if transacciones > 0 else Decimal("0.00"),
+            "porcentaje": (total / total_gral * 100) if total_gral > 0 else Decimal("0.00"),
+        })
 
     lista.sort(key=lambda x: x["total"], reverse=True)
     return lista
@@ -490,13 +590,14 @@ def exportar_ventas_csv(
         destino = rep_dir / f"export_ventas_{ts}.csv"
 
     query = (
-        session.query(Venta)
-        .filter(Venta.fecha >= fecha_inicio, Venta.fecha <= fecha_fin)
-        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+        _query_ventas_completadas(session, fecha_inicio, fecha_fin, usuario_id)
+        .options(
+            joinedload(Venta.usuario),
+            joinedload(Venta.cliente),
+            joinedload(Venta.detalles).joinedload(DetalleVenta.producto),
+        )
         .order_by(Venta.fecha.desc())
     )
-    if usuario_id:
-        query = query.filter(Venta.usuario_id == usuario_id)
 
     ventas = query.all()
 
