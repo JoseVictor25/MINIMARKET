@@ -5,10 +5,14 @@ Los precios y cantidades se almacenan como INTEGER en centavos
 para evitar errores de punto flotante.  Las propiedades .precio_*
 devuelven Decimal para uso en la lógica de negocio.
 """
-from decimal import Decimal
-from sqlalchemy import ForeignKey, Index, Integer, String
+from decimal import Decimal, ROUND_HALF_UP
+from sqlalchemy import ForeignKey, Index, Integer, String, event
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database import Base
+
+# Unidades de medida que admiten cantidades fraccionarias (kilo, gramo,
+# litro y mililitro). Cualquier otra unidad exige cantidades enteras.
+UNIDADES_CON_FRACCION = frozenset({"KG", "GR", "LT", "ML"})
 
 
 def _a_centavos(valor: Decimal | float | str | None) -> int:
@@ -51,9 +55,20 @@ class Producto(Base):
 
     # Relaciones
     categoria = relationship("Categoria", back_populates="productos")
+    presentaciones = relationship(
+        "Presentacion",
+        back_populates="producto",
+        cascade="all, delete-orphan",
+        order_by="Presentacion.id",
+    )
     detalles_venta = relationship("DetalleVenta", back_populates="producto")
     detalles_compra = relationship("DetalleCompra", back_populates="producto")
     ajustes = relationship("AjusteInventario", back_populates="producto")
+
+    @property
+    def permite_fraccion(self) -> bool:
+        """True solo para unidades de medida que admiten decimales."""
+        return (self.unidad_medida or "").strip().upper() in UNIDADES_CON_FRACCION
 
     # ── Propiedades de precio ─────────────────────────────────────────────────
     @property
@@ -95,3 +110,18 @@ class Producto(Base):
 
     def __repr__(self):
         return f"<Producto {self.codigo_barras} - {self.descripcion}>"
+
+
+@event.listens_for(Producto, "after_insert")
+def _crear_presentacion_unidad(_mapper, connection, target):
+    """Cada producto nuevo trae siempre su presentación 'Unidad' (factor 1)."""
+    from sqlalchemy import text
+
+    connection.execute(
+        text(
+            "INSERT OR IGNORE INTO presentaciones "
+            "(producto_id, nombre, unidades_por_presentacion) "
+            "VALUES (:pid, 'Unidad', 1)"
+        ),
+        {"pid": target.id},
+    )

@@ -6,6 +6,7 @@ database.py – Motor SQLite + SQLAlchemy.
 - init_db() crea las tablas si no existen y siembra datos iniciales.
 """
 from contextlib import contextmanager
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
@@ -80,6 +81,32 @@ _COLUMNAS_COMPRAS = (
 )
 _INDICE_COMPRAS_FACTURA = "uq_compras_proveedor_factura"
 
+# Compras por presentación (Fase 3, corrida 3A).
+_COLUMNAS_DETALLE_COMPRAS = (
+    ("presentacion_id", "ALTER TABLE detalle_compras ADD COLUMN presentacion_id INTEGER REFERENCES presentaciones(id)"),
+    ("presentacion_nombre", "ALTER TABLE detalle_compras ADD COLUMN presentacion_nombre VARCHAR(60) NOT NULL DEFAULT 'Unidad'"),
+    ("unidades_por_presentacion", "ALTER TABLE detalle_compras ADD COLUMN unidades_por_presentacion INTEGER NOT NULL DEFAULT 1"),
+    ("total_linea_c", "ALTER TABLE detalle_compras ADD COLUMN total_linea_c INTEGER"),
+)
+_SQL_TABLA_PRESENTACIONES = """
+    CREATE TABLE IF NOT EXISTS presentaciones (
+        id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        producto_id INTEGER NOT NULL REFERENCES productos(id) ON DELETE CASCADE,
+        nombre VARCHAR(60) NOT NULL,
+        unidades_por_presentacion INTEGER NOT NULL DEFAULT 1,
+        CONSTRAINT uq_presentaciones_producto_nombre UNIQUE (producto_id, nombre)
+    )
+"""
+
+
+def _estadisticas_migracion_vacias() -> dict[str, int]:
+    """Contadores de filas afectadas por la migración (para pruebas y reporte)."""
+    return {
+        "productos_con_presentacion_unidad": 0,
+        "detalles_compra_migrados": 0,
+        "compras_afectadas": 0,
+    }
+
 # Índices de rendimiento (punto 6). Se crean con IF NOT EXISTS para que
 # también apliquen a bases ya creadas.
 _INDICES_RENDIMIENTO: tuple[tuple[str, str, str], ...] = (
@@ -146,21 +173,44 @@ def _hay_migraciones_pendientes(conn) -> bool:
             return True
         if not _indice_existe(conn, _INDICE_COMPRAS_FACTURA):
             return True
+    if _tabla_existe(conn, "productos"):
+        if not _tabla_existe(conn, "presentaciones"):
+            return True
+        sin_unidad = conn.execute(text(
+            "SELECT 1 FROM productos p WHERE NOT EXISTS ("
+            "SELECT 1 FROM presentaciones pr WHERE pr.producto_id = p.id "
+            "AND pr.nombre = 'Unidad' AND pr.unidades_por_presentacion = 1"
+            ") LIMIT 1"
+        )).first()
+        if sin_unidad is not None:
+            return True
+    if _tabla_existe(conn, "detalle_compras") and any(
+        col not in _columnas_tabla(conn, "detalle_compras")
+        for col, _ in _COLUMNAS_DETALLE_COMPRAS
+    ):
+        return True
     if _indices_rendimiento_faltantes(conn):
         return True
     return False
 
 
 def _migrar_esquema(target_engine, db_path: Path | None = None,
-                    backup_dir: Path | None = None) -> Path | None:
+                    backup_dir: Path | None = None,
+                    stats: dict | None = None) -> Path | None:
     """
     Aplica las migraciones de esquema de forma idempotente.
 
     - Si no faltan columnas ni índices no hace nada (se puede ejecutar dos veces).
     - Si faltan, crea primero un respaldo consistente de la base.
     - No silencia errores: cualquier fallo se propaga al llamador.
+    :param stats: diccionario opcional donde se informan las filas afectadas.
     :returns: ruta del respaldo creado, o None si no hubo cambios.
     """
+    conteo = _estadisticas_migracion_vacias()
+    if stats is not None:
+        stats.clear()
+        stats.update(conteo)
+
     with target_engine.connect() as conn:
         pendiente = _hay_migraciones_pendientes(conn)
         if not pendiente:
@@ -233,11 +283,82 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
                     "ON compras (proveedor_id, numero_factura)"
                 ))
 
+        # Presentaciones: cada producto existente recibe "Unidad" (factor 1).
+        if _tabla_existe(conn, "productos"):
+            if not _tabla_existe(conn, "presentaciones"):
+                conn.execute(text(_SQL_TABLA_PRESENTACIONES))
+            resultado = conn.execute(text(
+                "INSERT OR IGNORE INTO presentaciones "
+                "(producto_id, nombre, unidades_por_presentacion) "
+                "SELECT id, 'Unidad', 1 FROM productos"
+            ))
+            conteo["productos_con_presentacion_unidad"] = max(
+                int(resultado.rowcount or 0), 0
+            )
+
+        # Compras anteriores: se marcan como "Unidad" con factor 1 y su total
+        # de línea se calcula una sola vez a partir de cantidad × precio.
+        if _tabla_existe(conn, "detalle_compras"):
+            columnas_detalle = _columnas_tabla(conn, "detalle_compras")
+            for col, sql in _COLUMNAS_DETALLE_COMPRAS:
+                if col not in columnas_detalle:
+                    conn.execute(text(sql))
+
+            unidad_por_producto: dict[int, int] = {}
+            if _tabla_existe(conn, "presentaciones"):
+                unidad_por_producto = {
+                    int(pid): int(pres_id)
+                    for pid, pres_id in conn.execute(text(
+                        "SELECT producto_id, id FROM presentaciones "
+                        "WHERE nombre = 'Unidad' AND unidades_por_presentacion = 1"
+                    )).fetchall()
+                }
+
+            filas = conn.execute(text(
+                "SELECT id, compra_id, producto_id, cantidad_m, precio_unitario_c "
+                "FROM detalle_compras "
+                "WHERE presentacion_id IS NULL OR total_linea_c IS NULL"
+            )).fetchall()
+            compras_afectadas: set[int] = set()
+            for detalle_id, compra_id, producto_id, cantidad_m, precio_c in filas:
+                total_c = int(
+                    (
+                        Decimal(int(cantidad_m or 0))
+                        * Decimal(int(precio_c or 0))
+                        / Decimal(1000)
+                    ).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+                )
+                pres_id = unidad_por_producto.get(int(producto_id))
+                if pres_id is not None:
+                    conn.execute(
+                        text(
+                            "UPDATE detalle_compras SET presentacion_id = :pres_id, "
+                            "presentacion_nombre = 'Unidad', "
+                            "unidades_por_presentacion = 1, total_linea_c = :total "
+                            "WHERE id = :id"
+                        ),
+                        {"pres_id": pres_id, "total": total_c, "id": detalle_id},
+                    )
+                    compras_afectadas.add(int(compra_id))
+                else:
+                    conn.execute(
+                        text(
+                            "UPDATE detalle_compras SET total_linea_c = :total "
+                            "WHERE id = :id"
+                        ),
+                        {"total": total_c, "id": detalle_id},
+                    )
+            conteo["detalles_compra_migrados"] = len(filas)
+            conteo["compras_afectadas"] = len(compras_afectadas)
+
         for nombre, tabla, columnas in _indices_rendimiento_faltantes(conn):
             conn.execute(text(
                 f"CREATE INDEX IF NOT EXISTS {nombre} ON {tabla} ({columnas})"
             ))
 
+    if stats is not None:
+        stats.clear()
+        stats.update(conteo)
     return respaldo
 
 

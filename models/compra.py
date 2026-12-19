@@ -1,7 +1,7 @@
 """
 models/compra.py – Cabecera de compra y clase de asociación DetalleCompra.
 """
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from sqlalchemy import ForeignKey, Index, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -21,9 +21,26 @@ class DetalleCompra(Base):
     _cantidad_m: Mapped[int] = mapped_column("cantidad_m", Integer, nullable=False)
     _precio_unitario_c: Mapped[int] = mapped_column("precio_unitario_c", Integer, nullable=False)
 
+    # Presentación comprada (snapshot histórico) y total de línea en centavos.
+    # El total de línea es la fuente de verdad: una caja de 12 unidades a
+    # 200 Bs no se puede representar exactamente como costo unitario.
+    presentacion_id: Mapped[int | None] = mapped_column(
+        ForeignKey("presentaciones.id"), nullable=True
+    )
+    presentacion_nombre: Mapped[str] = mapped_column(
+        String(60), nullable=False, default="Unidad"
+    )
+    _unidades_por_presentacion: Mapped[int] = mapped_column(
+        "unidades_por_presentacion", Integer, nullable=False, default=1
+    )
+    _total_linea_c: Mapped[int | None] = mapped_column(
+        "total_linea_c", Integer, nullable=True
+    )
+
     # Relaciones
     compra = relationship("Compra", back_populates="detalles")
     producto = relationship("Producto", back_populates="detalles_compra")
+    presentacion = relationship("Presentacion", back_populates="detalles_compra")
 
     @property
     def cantidad(self) -> Decimal:
@@ -42,8 +59,39 @@ class DetalleCompra(Base):
         self._precio_unitario_c = int(Decimal(str(valor)) * 100)
 
     @property
-    def subtotal_bs(self) -> Decimal:
+    def unidades_por_presentacion(self) -> int:
+        return int(self._unidades_por_presentacion or 1)
+
+    @unidades_por_presentacion.setter
+    def unidades_por_presentacion(self, valor):
+        self._unidades_por_presentacion = int(valor)
+
+    @property
+    def unidades_stock(self) -> Decimal:
+        """Unidades que entran al stock: cantidad × unidades por presentación."""
+        return Decimal(self._cantidad_m * self.unidades_por_presentacion) / 1000
+
+    @property
+    def unidades_stock_m(self) -> int:
+        return self._cantidad_m * self.unidades_por_presentacion
+
+    @property
+    def total_linea_bs(self) -> Decimal:
+        """Total de la línea en Bs; si no se guardó, se deriva de cantidad × precio."""
+        if self._total_linea_c is not None:
+            return Decimal(self._total_linea_c) / 100
         return self.cantidad * self.precio_unitario_bs
+
+    @total_linea_bs.setter
+    def total_linea_bs(self, valor):
+        numero = Decimal(str(valor))
+        self._total_linea_c = int(
+            (numero * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+
+    @property
+    def subtotal_bs(self) -> Decimal:
+        return self.total_linea_bs
 
 
 class Compra(Base):
