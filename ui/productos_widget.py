@@ -16,11 +16,14 @@ from PyQt5.QtWidgets import (
     QShortcut, QStyledItemDelegate, QInputDialog,
 )
 
+from sqlalchemy import func, or_
+from sqlalchemy.orm import joinedload
+
 from database import SessionLocal
 from models.producto import Producto
 from models.categoria import Categoria
 from models.ajuste_inventario import AjusteInventario
-from config import CURRENCY
+from config import CURRENCY, PAGE_SIZE
 from ui.styles import PALETTE, normalizar_botones, igualar_fila
 from services.barcode_service import normalizar_codigo_barras, consultar_producto_online
 from services.inventario_service import ajustar_stock
@@ -843,6 +846,8 @@ class ProductosWidget(QWidget):
         super().__init__(parent)
         self.usuario = usuario
         self.session = SessionLocal()
+        self._pagina_actual = 1
+        self._total_registros = 0
         self._build_ui()
         self._cargar_productos()
         normalizar_botones(self)
@@ -858,6 +863,11 @@ class ProductosWidget(QWidget):
         self._cargar_productos(self.input_buscar.text())
 
     def _build_ui(self):
+        self._timer_busqueda = QTimer(self)
+        self._timer_busqueda.setSingleShot(True)
+        self._timer_busqueda.setInterval(300)
+        self._timer_busqueda.timeout.connect(self._buscar_ahora)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(16, 16, 16, 16)
         lay.setSpacing(12)
@@ -875,7 +885,7 @@ class ProductosWidget(QWidget):
         self.input_buscar = QLineEdit()
         self.input_buscar.setPlaceholderText("🔍 Buscar por código o descripción...")
         self.input_buscar.setFixedWidth(280)
-        self.input_buscar.textChanged.connect(self._filtrar)
+        self.input_buscar.textChanged.connect(self._on_texto_busqueda)
         self.input_buscar.returnPressed.connect(self._on_enter_buscar)
         hdr.addWidget(self.input_buscar)
 
@@ -930,20 +940,90 @@ class ProductosWidget(QWidget):
             btn_toggle.hide()
 
         btn_row.addStretch()
+        estilo_pag = """
+            QPushButton {
+                background-color: #1e293b;
+                color: #e2e8f0;
+                border: 1px solid #475569;
+                border-radius: 6px;
+                padding: 0 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: #334155; }
+            QPushButton:disabled { color: #64748b; border-color: #334155; }
+        """
+        self.btn_anterior = QPushButton("◀ Anterior")
+        self.btn_anterior.setFixedHeight(34)
+        self.btn_anterior.setCursor(Qt.PointingHandCursor)
+        self.btn_anterior.setStyleSheet(estilo_pag)
+        self.btn_anterior.clicked.connect(lambda: self._cambiar_pagina(-1))
+        btn_row.addWidget(self.btn_anterior)
+
+        self.btn_siguiente = QPushButton("Siguiente ▶")
+        self.btn_siguiente.setFixedHeight(34)
+        self.btn_siguiente.setCursor(Qt.PointingHandCursor)
+        self.btn_siguiente.setStyleSheet(estilo_pag)
+        self.btn_siguiente.clicked.connect(lambda: self._cambiar_pagina(1))
+        btn_row.addWidget(self.btn_siguiente)
+
         self.lbl_total_prods = QLabel("")
         self.lbl_total_prods.setStyleSheet(f"color: {PALETTE['text_muted']};")
         btn_row.addWidget(self.lbl_total_prods)
 
         lay.addLayout(btn_row)
 
+    def _query_productos_filtrados(self, filtro: str = "", columnas=None):
+        """Consulta base con el filtro de búsqueda (sin paginar)."""
+        if columnas is None:
+            query = self.session.query(Producto)
+        else:
+            query = self.session.query(*columnas)
+        filtro_txt = (filtro or "").strip()
+        if filtro_txt:
+            like = f"%{filtro_txt}%"
+            query = query.filter(or_(
+                Producto.descripcion.ilike(like),
+                Producto.codigo_barras.ilike(like),
+            ))
+        return query
+
+    def _on_texto_busqueda(self, _texto: str):
+        self._timer_busqueda.start()
+
+    def _buscar_ahora(self):
+        self._pagina_actual = 1
+        self._cargar_productos(self.input_buscar.text())
+
+    def _filtrar(self, texto: str):
+        self._timer_busqueda.stop()
+        self._pagina_actual = 1
+        self._cargar_productos(texto)
+
+    def _cambiar_pagina(self, delta: int):
+        total_paginas = max(1, (self._total_registros + PAGE_SIZE - 1) // PAGE_SIZE)
+        destino = self._pagina_actual + delta
+        if 1 <= destino <= total_paginas:
+            self._pagina_actual = destino
+            self._cargar_productos(self.input_buscar.text())
+
     def _cargar_productos(self, filtro: str = ""):
-        query = self.session.query(Producto)
-        if filtro:
-            query = query.filter(
-                Producto.descripcion.ilike(f"%{filtro}%") |
-                Producto.codigo_barras.ilike(f"%{filtro}%")
-            )
-        productos = query.all()
+        base = self._query_productos_filtrados(filtro, [Producto.id]).subquery()
+        total = int(self.session.query(func.count(base.c.id)).scalar() or 0)
+        self._total_registros = total
+        total_paginas = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        if self._pagina_actual > total_paginas:
+            self._pagina_actual = total_paginas
+        offset = (self._pagina_actual - 1) * PAGE_SIZE
+
+        productos = (
+            self._query_productos_filtrados(filtro)
+            .options(joinedload(Producto.categoria))
+            .order_by(Producto.id)
+            .limit(PAGE_SIZE)
+            .offset(offset)
+            .all()
+        )
 
         self.tabla.setRowCount(len(productos))
         for i, p in enumerate(productos):
@@ -967,15 +1047,24 @@ class ProductosWidget(QWidget):
                 self.tabla.setItem(i, j, cell)
             self.tabla.item(i, 0).setData(Qt.UserRole, p.id)
 
-        self.lbl_total_prods.setText(f"{len(productos)} productos")
-
-    def _filtrar(self, texto: str):
-        self._cargar_productos(texto)
+        if total == 0:
+            texto_conteo = "0 de 0 | Pág. 1/1"
+        else:
+            texto_conteo = (
+                f"{offset + 1}-{offset + len(productos)} de {total} "
+                f"| Pág. {self._pagina_actual}/{total_paginas}"
+            )
+        self.lbl_total_prods.setText(texto_conteo)
+        self.btn_anterior.setEnabled(self._pagina_actual > 1)
+        self.btn_siguiente.setEnabled(self._pagina_actual < total_paginas)
 
     def _on_enter_buscar(self):
         txt = normalizar_codigo_barras(self.input_buscar.text())
         if not txt:
             return
+        self._timer_busqueda.stop()
+        self._pagina_actual = 1
+        self._cargar_productos(self.input_buscar.text())
 
         # Si coincide con algún código en la tabla, seleccionarlo
         for row in range(self.tabla.rowCount()):
@@ -1035,5 +1124,7 @@ class ProductosWidget(QWidget):
             self.datos_actualizados.emit("producto")
 
     def closeEvent(self, event):
+        if hasattr(self, "_timer_busqueda"):
+            self._timer_busqueda.stop()
         self.session.close()
         super().closeEvent(event)

@@ -9,7 +9,7 @@ import unicodedata
 from datetime import datetime, date
 from decimal import Decimal
 
-from PyQt5.QtCore import Qt, QDate, QEvent, QSize, QStringListModel, pyqtSignal
+from PyQt5.QtCore import Qt, QDate, QEvent, QSize, QTimer, QStringListModel, pyqtSignal
 from PyQt5.QtGui import QFont, QColor, QIcon, QPainter, QPen, QPixmap
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGridLayout, QLabel,
@@ -19,6 +19,9 @@ from PyQt5.QtWidgets import (
     QFrame, QTextEdit, QSplitter, QDateEdit, QFileDialog,
     QCompleter, QSizePolicy, QInputDialog,
 )
+
+from sqlalchemy import String, cast, func, or_
+from sqlalchemy.orm import joinedload
 
 from database import SessionLocal
 from models.compra import Compra, DetalleCompra
@@ -31,7 +34,7 @@ from services.compra_service import (
     registrar_compra,
 )
 from services.export_service import exportar_compras_excel, exportar_compras_pdf
-from config import CURRENCY, APP_NAME
+from config import CURRENCY, APP_NAME, PAGE_SIZE
 from ui.styles import PALETTE, BUTTON_METRICS, configurar_calendario_elegante, normalizar_botones, igualar_fila
 
 
@@ -768,7 +771,8 @@ class ComprasWidget(QWidget):
         super().__init__(parent)
         self.usuario = usuario
         self.session = SessionLocal()
-        self._compras_filtradas: list[Compra] = []
+        self._pagina_actual = 1
+        self._total_registros = 0
         self._build_ui()
 
     def actualizar(self):
@@ -798,6 +802,11 @@ class ComprasWidget(QWidget):
         self.combo_prov_filtro.blockSignals(False)
 
     def _build_ui(self):
+        self._timer_busqueda = QTimer(self)
+        self._timer_busqueda.setSingleShot(True)
+        self._timer_busqueda.setInterval(300)
+        self._timer_busqueda.timeout.connect(self._buscar_ahora)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
@@ -927,7 +936,7 @@ class ComprasWidget(QWidget):
         self.date_picker.setDate(QDate.currentDate())
         self.date_picker.setDisplayFormat("dd/MM/yyyy")
         configurar_calendario_elegante(self.date_picker)
-        self.date_picker.dateChanged.connect(lambda: self._cargar_compras())
+        self.date_picker.dateChanged.connect(self._cargar_desde_filtro)
         periodo_lay.addWidget(self.date_picker)
 
         # Selector de Mes
@@ -937,7 +946,7 @@ class ComprasWidget(QWidget):
                  "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
         self.combo_mes.addItems(meses)
         self.combo_mes.setCurrentIndex(datetime.now().month - 1)
-        self.combo_mes.currentIndexChanged.connect(lambda: self._cargar_compras())
+        self.combo_mes.currentIndexChanged.connect(self._cargar_desde_filtro)
         periodo_lay.addWidget(self.combo_mes)
 
         # Selector de Año
@@ -947,7 +956,7 @@ class ComprasWidget(QWidget):
         for y in range(current_year - 5, current_year + 3):
             self.combo_anio.addItem(str(y))
         self.combo_anio.setCurrentText(str(current_year))
-        self.combo_anio.currentIndexChanged.connect(lambda: self._cargar_compras())
+        self.combo_anio.currentIndexChanged.connect(self._cargar_desde_filtro)
         periodo_lay.addWidget(self.combo_anio)
 
         # Filtro por proveedor
@@ -960,7 +969,7 @@ class ComprasWidget(QWidget):
                 self.combo_prov_filtro.addItem(p.razon_social, p.id)
         except Exception:
             pass
-        self.combo_prov_filtro.currentIndexChanged.connect(lambda: self._cargar_compras())
+        self.combo_prov_filtro.currentIndexChanged.connect(self._cargar_desde_filtro)
         busqueda_lay.addWidget(self.combo_prov_filtro, 1)
 
         # Búsqueda rápida por texto
@@ -968,7 +977,7 @@ class ComprasWidget(QWidget):
         self.input_buscar.setFixedHeight(34)
         self.input_buscar.setFixedWidth(270)
         self.input_buscar.setPlaceholderText("🔍 Buscar factura, proveedor, usuario...")
-        self.input_buscar.textChanged.connect(lambda: self._cargar_compras())
+        self.input_buscar.textChanged.connect(self._on_texto_busqueda)
         busqueda_lay.addWidget(self.input_buscar, 2)
         filter_lay.addLayout(periodo_lay)
         filter_lay.addLayout(busqueda_lay)
@@ -1048,6 +1057,33 @@ class ComprasWidget(QWidget):
             self.btn_anular_compra.hide()
 
         bot_bar.addStretch()
+        estilo_pag = """
+            QPushButton {
+                background-color: #1e293b;
+                color: #e2e8f0;
+                border: 1px solid #475569;
+                border-radius: 6px;
+                padding: 0 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: #334155; }
+            QPushButton:disabled { color: #64748b; border-color: #334155; }
+        """
+        self.btn_anterior = QPushButton("◀ Anterior")
+        self.btn_anterior.setFixedHeight(34)
+        self.btn_anterior.setCursor(Qt.PointingHandCursor)
+        self.btn_anterior.setStyleSheet(estilo_pag)
+        self.btn_anterior.clicked.connect(lambda: self._cambiar_pagina(-1))
+        bot_bar.addWidget(self.btn_anterior)
+
+        self.btn_siguiente = QPushButton("Siguiente ▶")
+        self.btn_siguiente.setFixedHeight(34)
+        self.btn_siguiente.setCursor(Qt.PointingHandCursor)
+        self.btn_siguiente.setStyleSheet(estilo_pag)
+        self.btn_siguiente.clicked.connect(lambda: self._cambiar_pagina(1))
+        bot_bar.addWidget(self.btn_siguiente)
+
         self.lbl_conteo = QLabel("Mostrando 0 compras")
         self.lbl_conteo.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 500;")
         bot_bar.addWidget(self.lbl_conteo)
@@ -1088,7 +1124,7 @@ class ComprasWidget(QWidget):
             self.combo_anio.show()
 
         if hasattr(self, "tabla"):
-            self._cargar_compras()
+            self._cargar_desde_filtro()
 
     def _obtener_fechas_filtro(self) -> tuple[datetime | None, datetime | None, str]:
         modo = self.combo_periodo.currentText()
@@ -1124,10 +1160,14 @@ class ComprasWidget(QWidget):
         else:
             return None, None, "Todos los registros"
 
-    def _cargar_compras(self):
-        inicio, fin, periodo_str = self._obtener_fechas_filtro()
-        query = self.session.query(Compra)
+    def _query_compras_filtradas(self, columnas=None):
+        """Consulta base con todos los filtros del listado (sin paginar)."""
+        if columnas is None:
+            query = self.session.query(Compra)
+        else:
+            query = self.session.query(*columnas)
 
+        inicio, fin, _ = self._obtener_fechas_filtro()
         if inicio and fin:
             query = query.filter(Compra.fecha >= inicio, Compra.fecha <= fin)
 
@@ -1137,37 +1177,104 @@ class ComprasWidget(QWidget):
         if prov_id:
             query = query.filter(Compra.proveedor_id == prov_id)
 
-        compras = query.order_by(Compra.fecha.desc()).all()
-
-        # Filtrar por texto si hay búsqueda
-        filtro_txt = self.input_buscar.text().strip().lower()
+        filtro_txt = self.input_buscar.text().strip() if hasattr(self, "input_buscar") else ""
         if filtro_txt:
-            compras = [
-                c for c in compras
-                if filtro_txt in str(c.id)
-                or filtro_txt in c.numero_factura.lower()
-                or (c.proveedor and filtro_txt in c.proveedor.razon_social.lower())
-                or (c.proveedor and filtro_txt in (c.proveedor.nit or "").lower())
-                or (c.usuario and filtro_txt in c.usuario.username.lower())
-                or (c.observacion and filtro_txt in c.observacion.lower())
-            ]
+            like = f"%{filtro_txt}%"
+            query = (
+                query.outerjoin(Proveedor, Proveedor.id == Compra.proveedor_id)
+                .outerjoin(Usuario, Usuario.id == Compra.usuario_id)
+                .filter(or_(
+                    cast(Compra.id, String).ilike(like),
+                    Compra.numero_factura.ilike(like),
+                    Proveedor.razon_social.ilike(like),
+                    Proveedor.nit.ilike(like),
+                    Usuario.username.ilike(like),
+                    Compra.observacion.ilike(like),
+                ))
+            )
+        return query
 
-        self._compras_filtradas = compras
+    def _cargar_desde_filtro(self):
+        """Al cambiar un filtro se detiene la espera y se vuelve a la página 1."""
+        self._timer_busqueda.stop()
+        self._pagina_actual = 1
+        self._cargar_compras()
+
+    def _on_texto_busqueda(self, _texto: str):
+        self._timer_busqueda.start()
+
+    def _buscar_ahora(self):
+        self._pagina_actual = 1
+        self._cargar_compras()
+
+    def _cambiar_pagina(self, delta: int):
+        total_paginas = max(1, (self._total_registros + PAGE_SIZE - 1) // PAGE_SIZE)
+        destino = self._pagina_actual + delta
+        if 1 <= destino <= total_paginas:
+            self._pagina_actual = destino
+            self._cargar_compras()
+
+    def _compras_para_exportar(self) -> list[Compra]:
+        """Todas las compras que cumplen el filtro, no solo la página visible."""
+        return (
+            self._query_compras_filtradas()
+            .options(
+                joinedload(Compra.proveedor),
+                joinedload(Compra.usuario),
+                joinedload(Compra.detalles),
+            )
+            .order_by(Compra.fecha.desc(), Compra.id.desc())
+            .all()
+        )
+
+    def _cargar_compras(self):
+        _, _, periodo_str = self._obtener_fechas_filtro()
+        base = self._query_compras_filtradas(
+            [Compra.id, Compra.estado, Compra.proveedor_id]
+        ).subquery()
+        total, provs_unicos = self.session.query(
+            func.count(base.c.id),
+            func.count(func.distinct(base.c.proveedor_id)),
+        ).select_from(base).one()
+        total = int(total or 0)
+        provs_unicos = int(provs_unicos or 0)
+
+        total_num = self.session.query(
+            func.coalesce(
+                func.sum(DetalleCompra._cantidad_m * DetalleCompra._precio_unitario_c),
+                0,
+            )
+        ).select_from(DetalleCompra).join(
+            base, base.c.id == DetalleCompra.compra_id
+        ).filter(base.c.estado == Compra.ESTADO_COMPLETADA).scalar()
+        # Enteros (milésimas × centavos) divididos una sola vez a Bolivianos.
+        total_monto = Decimal(int(total_num or 0)) / Decimal(100000)
+
+        self._total_registros = total
+        total_paginas = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        if self._pagina_actual > total_paginas:
+            self._pagina_actual = total_paginas
+        offset = (self._pagina_actual - 1) * PAGE_SIZE
+
+        compras = (
+            self._query_compras_filtradas()
+            .options(
+                joinedload(Compra.proveedor),
+                joinedload(Compra.usuario),
+                joinedload(Compra.detalles),
+            )
+            .order_by(Compra.fecha.desc(), Compra.id.desc())
+            .limit(PAGE_SIZE)
+            .offset(offset)
+            .all()
+        )
 
         # Actualizar Tarjetas KPI (las compras anuladas no cuentan como inversión)
-        total_monto = sum(
-            (
-                c.total_bs for c in compras
-                if getattr(c, "estado", Compra.ESTADO_COMPLETADA) == Compra.ESTADO_COMPLETADA
-            ),
-            Decimal("0.00"),
-        )
-        provs_unicos = len(set(c.proveedor_id for c in compras if c.proveedor_id))
         self.lbl_kpi_total.setText(f"{CURRENCY} {total_monto:,.2f}")
-        self.lbl_kpi_cant.setText(f"{len(compras)} compras")
+        self.lbl_kpi_cant.setText(f"{total} compras")
         self.lbl_kpi_provs.setText(f"{provs_unicos} proveedores")
 
-        # Actualizar Tabla
+        # Actualizar Tabla (solo la página actual)
         self.tabla.setRowCount(len(compras))
         for i, c in enumerate(compras):
             prov_nom = c.proveedor.razon_social if c.proveedor else "Sin proveedor"
@@ -1234,7 +1341,17 @@ class ComprasWidget(QWidget):
 
             self.tabla.item(i, 0).setData(Qt.UserRole, c.id)
 
-        self.lbl_conteo.setText(f"Mostrando {len(compras)} compra(s) | {periodo_str}")
+        if total == 0:
+            texto_conteo = "0 de 0 | Pág. 1/1"
+        else:
+            texto_conteo = (
+                f"{offset + 1}-{offset + len(compras)} de {total} "
+                f"| Pág. {self._pagina_actual}/{total_paginas}"
+            )
+        self.lbl_conteo.setText(texto_conteo)
+        self.lbl_conteo.setToolTip(periodo_str)
+        self.btn_anterior.setEnabled(self._pagina_actual > 1)
+        self.btn_siguiente.setEnabled(self._pagina_actual < total_paginas)
         normalizar_botones(self.tabla)
 
     def _get_compra_seleccionada(self) -> Compra | None:
@@ -1332,7 +1449,8 @@ class ComprasWidget(QWidget):
             )
 
     def _exportar_excel(self):
-        if not self._compras_filtradas:
+        compras = self._compras_para_exportar()
+        if not compras:
             QMessageBox.warning(self, "Sin Datos", "No hay compras registradas en el período seleccionado para exportar.")
             return
 
@@ -1343,7 +1461,7 @@ class ComprasWidget(QWidget):
             return
 
         try:
-            exportar_compras_excel(self._compras_filtradas, path, periodo_str)
+            exportar_compras_excel(compras, path, periodo_str)
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de compras en Excel se guardó correctamente en:\n{path}\n\n¿Desea abrir el archivo ahora?",
@@ -1355,7 +1473,8 @@ class ComprasWidget(QWidget):
             QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo Excel:\n{e}")
 
     def _exportar_pdf(self):
-        if not self._compras_filtradas:
+        compras = self._compras_para_exportar()
+        if not compras:
             QMessageBox.warning(self, "Sin Datos", "No hay compras registradas en el período seleccionado para exportar.")
             return
 
@@ -1366,7 +1485,7 @@ class ComprasWidget(QWidget):
             return
 
         try:
-            exportar_compras_pdf(self._compras_filtradas, path, periodo_str)
+            exportar_compras_pdf(compras, path, periodo_str)
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de compras en PDF se generó exitosamente en:\n{path}\n\n¿Desea abrir el documento ahora?",
@@ -1378,5 +1497,7 @@ class ComprasWidget(QWidget):
             QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo PDF:\n{e}")
 
     def closeEvent(self, event):
+        if hasattr(self, "_timer_busqueda"):
+            self._timer_busqueda.stop()
         self.session.close()
         super().closeEvent(event)

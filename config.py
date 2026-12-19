@@ -87,6 +87,10 @@ def get_brand_text_color(hex_color: str = BRAND_COLOR, override: str = BRAND_TEX
         return "#ffffff"
 
 
+# ── Rendimiento de listados (Fase 2, punto 8) ─────────────────────────────────
+# Filas por página en los listados; valor fijo, no configurable por el usuario.
+PAGE_SIZE = 200
+
 # ── Seguridad ────────────────────────────────────────────────────────────────
 # Contraseña por defecto del primer usuario admin (cambiar tras primer inicio)
 DEFAULT_ADMIN_PASSWORD = "admin123"

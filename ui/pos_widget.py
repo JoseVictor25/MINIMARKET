@@ -27,6 +27,8 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtGui import QKeySequence, QFont, QColor, QStandardItemModel, QStandardItem, QPixmap, QIcon, QPainter, QBrush
 
+from sqlalchemy import func, or_
+
 from database import SessionLocal, get_session
 from models.producto import Producto
 from models.cliente import Cliente
@@ -39,7 +41,7 @@ from services.archivo_service import resolver_ruta, guardar_comprobante_pago, gu
 from services.qr_service import generar_pixmap_qr_dinamico, generar_qr_pil
 from ui.caja_dialog import AperturaCajaDialog, CierreCajaDialog
 from ui.qr_dialog import GestionQRDialog, VisualizadorImagenDialog
-from config import CURRENCY, APP_NAME, QR_DIR
+from config import CURRENCY, APP_NAME, QR_DIR, PAGE_SIZE
 from ui.styles import PALETTE, normalizar_botones, configurar_boton, igualar_fila
 from services.barcode_service import normalizar_codigo_barras
 
@@ -67,6 +69,8 @@ class BuscarProductoDialog(QDialog):
     def __init__(self, session, parent=None):
         super().__init__(parent)
         self.session = session
+        self._pagina_actual = 1
+        self._total_registros = 0
         self.setWindowTitle("🔍 Buscar Producto – Mini Market")
         self.setMinimumSize(640, 460)
         self.setModal(True)
@@ -74,6 +78,11 @@ class BuscarProductoDialog(QDialog):
         normalizar_botones(self)
 
     def _build_ui(self):
+        self._timer_busqueda = QTimer(self)
+        self._timer_busqueda.setSingleShot(True)
+        self._timer_busqueda.setInterval(300)
+        self._timer_busqueda.timeout.connect(self._buscar_ahora)
+
         lay = QVBoxLayout(self)
         lay.setSpacing(12)
         lay.setContentsMargins(18, 18, 18, 18)
@@ -92,7 +101,7 @@ class BuscarProductoDialog(QDialog):
                 border-radius: 8px;
             }}
         """)
-        self.input_buscar.textChanged.connect(self._filtrar)
+        self.input_buscar.textChanged.connect(self._on_texto_busqueda)
         self.input_buscar.returnPressed.connect(self._on_enter_pressed)
         lay.addWidget(self.input_buscar)
 
@@ -105,6 +114,19 @@ class BuscarProductoDialog(QDialog):
         self.tabla.verticalHeader().setVisible(False)
         self.tabla.doubleClicked.connect(self._seleccionar)
         lay.addWidget(self.tabla)
+
+        # Paginación (PAGE_SIZE filas por página)
+        pag_lay = QHBoxLayout()
+        pag_lay.addStretch()
+        self.btn_anterior = QPushButton("◀ Anterior")
+        self.btn_anterior.clicked.connect(lambda: self._cambiar_pagina(-1))
+        pag_lay.addWidget(self.btn_anterior)
+        self.btn_siguiente = QPushButton("Siguiente ▶")
+        self.btn_siguiente.clicked.connect(lambda: self._cambiar_pagina(1))
+        pag_lay.addWidget(self.btn_siguiente)
+        self.lbl_conteo = QLabel("")
+        pag_lay.addWidget(self.lbl_conteo)
+        lay.addLayout(pag_lay)
 
         # Botones de pie
         btn_box = QHBoxLayout()
@@ -126,21 +148,67 @@ class BuscarProductoDialog(QDialog):
         self._cargar_todos()
         self.input_buscar.setFocus()
 
+    def _query_productos(self, texto: str, columnas=None):
+        if columnas is None:
+            query = self.session.query(Producto)
+        else:
+            query = self.session.query(*columnas)
+        query = query.filter(Producto.activo == True)
+        filtro_txt = (texto or "").strip()
+        if filtro_txt:
+            like = f"%{filtro_txt}%"
+            query = query.filter(or_(
+                Producto.descripcion.ilike(like),
+                Producto.codigo_barras.ilike(like),
+            ))
+        return query
+
     def _cargar_todos(self):
-        productos = self.session.query(Producto).filter_by(activo=True).all()
-        self._llenar_tabla(productos)
+        self._filtrar("")
+
+    def _on_texto_busqueda(self, _texto: str):
+        self._timer_busqueda.start()
+
+    def _buscar_ahora(self):
+        self._filtrar(self.input_buscar.text())
 
     def _filtrar(self, texto: str):
-        texto = texto.strip().lower()
-        if not texto:
-            self._cargar_todos()
-            return
-        productos = self.session.query(Producto).filter(Producto.activo == True).all()
-        filtrados = [
-            p for p in productos
-            if texto in p.descripcion.lower() or texto in p.codigo_barras.lower()
-        ]
-        self._llenar_tabla(filtrados)
+        self._timer_busqueda.stop()
+        self._pagina_actual = 1
+        self._cargar_pagina(texto)
+
+    def _cambiar_pagina(self, delta: int):
+        total_paginas = max(1, (self._total_registros + PAGE_SIZE - 1) // PAGE_SIZE)
+        destino = self._pagina_actual + delta
+        if 1 <= destino <= total_paginas:
+            self._pagina_actual = destino
+            self._cargar_pagina(self.input_buscar.text())
+
+    def _cargar_pagina(self, texto: str):
+        base = self._query_productos(texto, [Producto.id]).subquery()
+        total = int(self.session.query(func.count(base.c.id)).scalar() or 0)
+        self._total_registros = total
+        total_paginas = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        if self._pagina_actual > total_paginas:
+            self._pagina_actual = total_paginas
+        offset = (self._pagina_actual - 1) * PAGE_SIZE
+        productos = (
+            self._query_productos(texto)
+            .order_by(Producto.id)
+            .limit(PAGE_SIZE)
+            .offset(offset)
+            .all()
+        )
+        self._llenar_tabla(productos)
+        if total == 0:
+            self.lbl_conteo.setText("0 de 0 | Pág. 1/1")
+        else:
+            self.lbl_conteo.setText(
+                f"{offset + 1}-{offset + len(productos)} de {total} "
+                f"| Pág. {self._pagina_actual}/{total_paginas}"
+            )
+        self.btn_anterior.setEnabled(self._pagina_actual > 1)
+        self.btn_siguiente.setEnabled(self._pagina_actual < total_paginas)
 
     def _llenar_tabla(self, productos: list):
         self.tabla.setRowCount(len(productos))

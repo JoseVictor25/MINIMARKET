@@ -3,7 +3,7 @@ import calendar
 from datetime import datetime, date
 from decimal import Decimal
 
-from PyQt5.QtCore import Qt, QDate, pyqtSignal
+from PyQt5.QtCore import Qt, QDate, QTimer, pyqtSignal
 from PyQt5.QtGui import QFont, QColor
 from PyQt5.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel,
@@ -12,10 +12,13 @@ from PyQt5.QtWidgets import (
     QFrame, QDialog, QScrollArea, QComboBox, QDateEdit, QFileDialog,
     QFormLayout, QSizePolicy, QInputDialog,
 )
+from sqlalchemy import String, case, cast, func, or_
+from sqlalchemy.orm import joinedload
 
 from database import SessionLocal
-from models.venta import Venta
+from models.venta import Venta, DetalleVenta
 from models.usuario import Usuario
+from models.cliente import Cliente
 from models.caja import SesionCaja
 from services.venta_service import (
     anular_venta,
@@ -26,7 +29,7 @@ from services.venta_service import (
 from services.ticket_service import generar_ticket_pdf, construir_layout_ticket
 from services.print_service import imprimir_layout
 from services.export_service import exportar_ventas_excel, exportar_ventas_pdf
-from config import CURRENCY, APP_NAME
+from config import CURRENCY, APP_NAME, PAGE_SIZE
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
 from ui.qr_dialog import VisualizadorImagenDialog
 
@@ -294,7 +297,8 @@ class VentasWidget(QWidget):
         super().__init__(parent)
         self.usuario = usuario
         self.session = SessionLocal()
-        self._ventas_filtradas: list[Venta] = []
+        self._pagina_actual = 1
+        self._total_registros = 0
         self._build_ui()
 
     def actualizar(self):
@@ -306,6 +310,11 @@ class VentasWidget(QWidget):
         self._cargar_ventas()
 
     def _build_ui(self):
+        self._timer_busqueda = QTimer(self)
+        self._timer_busqueda.setSingleShot(True)
+        self._timer_busqueda.setInterval(300)
+        self._timer_busqueda.timeout.connect(self._buscar_ahora)
+
         lay = QVBoxLayout(self)
         lay.setContentsMargins(18, 16, 18, 16)
         lay.setSpacing(14)
@@ -411,7 +420,7 @@ class VentasWidget(QWidget):
         self.date_picker.setDate(QDate.currentDate())
         self.date_picker.setDisplayFormat("dd/MM/yyyy")
         configurar_calendario_elegante(self.date_picker)
-        self.date_picker.dateChanged.connect(lambda: self._cargar_ventas())
+        self.date_picker.dateChanged.connect(self._cargar_desde_filtro)
         filter_lay.addWidget(self.date_picker)
 
         # Selector de Mes
@@ -421,7 +430,7 @@ class VentasWidget(QWidget):
                  "Julio", "Agosto", "Septiembre", "Octubre", "Noviembre", "Diciembre"]
         self.combo_mes.addItems(meses)
         self.combo_mes.setCurrentIndex(datetime.now().month - 1)
-        self.combo_mes.currentIndexChanged.connect(lambda: self._cargar_ventas())
+        self.combo_mes.currentIndexChanged.connect(self._cargar_desde_filtro)
         filter_lay.addWidget(self.combo_mes)
 
         # Selector de Año
@@ -431,7 +440,7 @@ class VentasWidget(QWidget):
         for y in range(current_year - 5, current_year + 3):
             self.combo_anio.addItem(str(y))
         self.combo_anio.setCurrentText(str(current_year))
-        self.combo_anio.currentIndexChanged.connect(lambda: self._cargar_ventas())
+        self.combo_anio.currentIndexChanged.connect(self._cargar_desde_filtro)
         filter_lay.addWidget(self.combo_anio)
 
         filter_lay.addStretch()
@@ -441,7 +450,7 @@ class VentasWidget(QWidget):
         self.input_buscar.setFixedHeight(34)
         self.input_buscar.setFixedWidth(270)
         self.input_buscar.setPlaceholderText("🔍 Buscar N° trans., cliente, cajero...")
-        self.input_buscar.textChanged.connect(lambda: self._cargar_ventas())
+        self.input_buscar.textChanged.connect(self._on_texto_busqueda)
         filter_lay.addWidget(self.input_buscar)
 
         lay.addWidget(filter_frame)
@@ -589,6 +598,33 @@ class VentasWidget(QWidget):
             btn_anular.hide()
 
         btn_row2.addStretch()
+        estilo_pag = """
+            QPushButton {
+                background-color: #1e293b;
+                color: #e2e8f0;
+                border: 1px solid #475569;
+                border-radius: 6px;
+                padding: 0 12px;
+                font-size: 12px;
+                font-weight: 600;
+            }
+            QPushButton:hover { background-color: #334155; }
+            QPushButton:disabled { color: #64748b; border-color: #334155; }
+        """
+        self.btn_anterior = QPushButton("◀ Anterior")
+        self.btn_anterior.setFixedHeight(34)
+        self.btn_anterior.setCursor(Qt.PointingHandCursor)
+        self.btn_anterior.setStyleSheet(estilo_pag)
+        self.btn_anterior.clicked.connect(lambda: self._cambiar_pagina(-1))
+        btn_row2.addWidget(self.btn_anterior)
+
+        self.btn_siguiente = QPushButton("Siguiente ▶")
+        self.btn_siguiente.setFixedHeight(34)
+        self.btn_siguiente.setCursor(Qt.PointingHandCursor)
+        self.btn_siguiente.setStyleSheet(estilo_pag)
+        self.btn_siguiente.clicked.connect(lambda: self._cambiar_pagina(1))
+        btn_row2.addWidget(self.btn_siguiente)
+
         self.lbl_conteo = QLabel("Mostrando 0 ventas")
         self.lbl_conteo.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 500;")
         btn_row2.addWidget(self.lbl_conteo)
@@ -633,7 +669,7 @@ class VentasWidget(QWidget):
             self.combo_anio.show()
 
         if hasattr(self, "tabla"):
-            self._cargar_ventas()
+            self._cargar_desde_filtro()
 
     def _obtener_fechas_filtro(self) -> tuple[datetime | None, datetime | None, str]:
         modo = self.combo_periodo.currentText()
@@ -669,45 +705,102 @@ class VentasWidget(QWidget):
         else:
             return None, None, "Todos los registros"
 
-    def _cargar_ventas(self):
-        inicio, fin, periodo_str = self._obtener_fechas_filtro()
-        query = self.session.query(Venta)
-
+    def _query_ventas_filtradas(self, columnas=None):
+        """Consulta base con todos los filtros del listado (sin paginar)."""
+        if columnas is None:
+            query = self.session.query(Venta)
+        else:
+            query = self.session.query(*columnas)
+        inicio, fin, _ = self._obtener_fechas_filtro()
         if not self.usuario.es_admin():
             query = query.filter(Venta.usuario_id == self.usuario.id)
-
         if inicio and fin:
             query = query.filter(Venta.fecha >= inicio, Venta.fecha <= fin)
 
-        ventas = query.order_by(Venta.fecha.desc()).all()
-
-        # Filtrar por texto
-        filtro_txt = self.input_buscar.text().strip().lower()
+        filtro_txt = self.input_buscar.text().strip()
         if filtro_txt:
-            ventas = [
-                v for v in ventas
-                if filtro_txt in str(v.numero_transaccion)
-                or (v.usuario and filtro_txt in v.usuario.username.lower())
-                or (v.cliente and filtro_txt in v.cliente.razon_social.lower())
-                or (v.cliente and filtro_txt in (v.cliente.nit or "").lower())
-                or filtro_txt in v.metodo_pago.lower()
-                or filtro_txt in v.estado.lower()
-                or filtro_txt in v.fecha.strftime("%d/%m/%Y")
-            ]
+            like = f"%{filtro_txt}%"
+            query = (
+                query.outerjoin(Usuario, Usuario.id == Venta.usuario_id)
+                .outerjoin(Cliente, Cliente.id == Venta.cliente_id)
+                .filter(or_(
+                    cast(Venta.numero_transaccion, String).ilike(like),
+                    Usuario.username.ilike(like),
+                    Cliente.razon_social.ilike(like),
+                    Cliente.nit.ilike(like),
+                    Venta.metodo_pago.ilike(like),
+                    Venta.estado.ilike(like),
+                    func.strftime("%d/%m/%Y", Venta.fecha).ilike(like),
+                ))
+            )
+        return query
 
-        self._ventas_filtradas = ventas
+    def _cargar_desde_filtro(self):
+        """Al cambiar un filtro se detiene la espera y se vuelve a la página 1."""
+        self._timer_busqueda.stop()
+        self._pagina_actual = 1
+        self._cargar_ventas()
 
-        # Métricas KPI
-        ventas_completadas = [v for v in ventas if v.estado == Venta.ESTADO_COMPLETADA]
-        total_facturado = sum((v.total_bs for v in ventas_completadas), Decimal("0.00"))
-        cant_completadas = len(ventas_completadas)
-        cant_anuladas = len(ventas) - cant_completadas
+    def _on_texto_busqueda(self, _texto: str):
+        self._timer_busqueda.start()
+
+    def _buscar_ahora(self):
+        self._pagina_actual = 1
+        self._cargar_ventas()
+
+    def _cambiar_pagina(self, delta: int):
+        total_paginas = max(1, (self._total_registros + PAGE_SIZE - 1) // PAGE_SIZE)
+        destino = self._pagina_actual + delta
+        if 1 <= destino <= total_paginas:
+            self._pagina_actual = destino
+            self._cargar_ventas()
+
+    def _cargar_ventas(self):
+        _, _, periodo_str = self._obtener_fechas_filtro()
+        base = self._query_ventas_filtradas([Venta.id, Venta.estado]).subquery()
+        total, cant_completadas = self.session.query(
+            func.count(base.c.id),
+            func.coalesce(func.sum(case(
+                (base.c.estado == Venta.ESTADO_COMPLETADA, 1), else_=0
+            )), 0),
+        ).select_from(base).one()
+        total = int(total or 0)
+        cant_completadas = int(cant_completadas or 0)
+        cant_anuladas = total - cant_completadas
+
+        total_num = self.session.query(
+            func.coalesce(
+                func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c), 0
+            )
+        ).select_from(DetalleVenta).join(
+            base, base.c.id == DetalleVenta.venta_id
+        ).filter(base.c.estado == Venta.ESTADO_COMPLETADA).scalar()
+        # Enteros (milésimas × centavos) divididos una sola vez a Bolivianos.
+        total_facturado = Decimal(int(total_num or 0)) / Decimal(100000)
+
+        self._total_registros = total
+        total_paginas = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
+        if self._pagina_actual > total_paginas:
+            self._pagina_actual = total_paginas
+        offset = (self._pagina_actual - 1) * PAGE_SIZE
+        ventas = (
+            self._query_ventas_filtradas()
+            .options(
+                joinedload(Venta.usuario),
+                joinedload(Venta.cliente),
+                joinedload(Venta.detalles),
+            )
+            .order_by(Venta.fecha.desc(), Venta.id.desc())
+            .limit(PAGE_SIZE)
+            .offset(offset)
+            .all()
+        )
 
         self.lbl_kpi_total.setText(f"{CURRENCY} {total_facturado:,.2f}")
         self.lbl_kpi_cant.setText(f"{cant_completadas} ventas")
         self.lbl_kpi_anul.setText(f"{cant_anuladas} anuladas")
 
-        # Cargar Tabla
+        # Cargar Tabla (solo la página actual)
         self.tabla.setRowCount(len(ventas))
         for i, v in enumerate(ventas):
             if v.metodo_pago == "mixto":
@@ -767,7 +860,17 @@ class VentasWidget(QWidget):
 
             self.tabla.item(i, 0).setData(Qt.UserRole, v.id)
 
-        self.lbl_conteo.setText(f"Mostrando {len(ventas)} venta(s) | {periodo_str}")
+        if total == 0:
+            texto_conteo = "0 de 0 | Pág. 1/1"
+        else:
+            texto_conteo = (
+                f"{offset + 1}-{offset + len(ventas)} de {total} "
+                f"| Pág. {self._pagina_actual}/{total_paginas}"
+            )
+        self.lbl_conteo.setText(texto_conteo)
+        self.lbl_conteo.setToolTip(periodo_str)
+        self.btn_anterior.setEnabled(self._pagina_actual > 1)
+        self.btn_siguiente.setEnabled(self._pagina_actual < total_paginas)
 
     def _get_venta_seleccionada(self) -> Venta | None:
         row = self.tabla.currentRow()
@@ -937,8 +1040,22 @@ class VentasWidget(QWidget):
             self.session.rollback()
             QMessageBox.critical(self, "Error", f"No se pudo anular la venta:\n{e}")
 
+    def _ventas_para_exportar(self) -> list[Venta]:
+        """Todas las ventas que cumplen el filtro, no solo la página visible."""
+        return (
+            self._query_ventas_filtradas()
+            .options(
+                joinedload(Venta.usuario),
+                joinedload(Venta.cliente),
+                joinedload(Venta.detalles),
+            )
+            .order_by(Venta.fecha.desc(), Venta.id.desc())
+            .all()
+        )
+
     def _exportar_excel(self):
-        if not self._ventas_filtradas:
+        ventas = self._ventas_para_exportar()
+        if not ventas:
             QMessageBox.warning(self, "Sin Datos", "No hay ventas registradas en el período seleccionado para exportar.")
             return
 
@@ -949,7 +1066,7 @@ class VentasWidget(QWidget):
             return
 
         try:
-            exportar_ventas_excel(self._ventas_filtradas, path, periodo_str)
+            exportar_ventas_excel(ventas, path, periodo_str)
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de ventas en Excel se guardó correctamente en:\n{path}\n\n¿Desea abrir el archivo ahora?",
@@ -961,7 +1078,8 @@ class VentasWidget(QWidget):
             QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo Excel:\n{e}")
 
     def _exportar_pdf(self):
-        if not self._ventas_filtradas:
+        ventas = self._ventas_para_exportar()
+        if not ventas:
             QMessageBox.warning(self, "Sin Datos", "No hay ventas registradas en el período seleccionado para exportar.")
             return
 
@@ -972,7 +1090,7 @@ class VentasWidget(QWidget):
             return
 
         try:
-            exportar_ventas_pdf(self._ventas_filtradas, path, periodo_str)
+            exportar_ventas_pdf(ventas, path, periodo_str)
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de ventas en PDF se generó exitosamente en:\n{path}\n\n¿Desea abrir el documento ahora?",
@@ -984,5 +1102,7 @@ class VentasWidget(QWidget):
             QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo PDF:\n{e}")
 
     def closeEvent(self, event):
+        if hasattr(self, "_timer_busqueda"):
+            self._timer_busqueda.stop()
         self.session.close()
         super().closeEvent(event)
