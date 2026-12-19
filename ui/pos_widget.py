@@ -3049,7 +3049,8 @@ class POSWidget(QWidget):
                 )
                 if resp == QMessageBox.Yes:
                     from ui.productos_widget import ProductoDialog
-                    dlg = ProductoDialog(self.session, parent=self, codigo_inicial=codigo_limpio)
+                    dlg = ProductoDialog(self.session, parent=self, codigo_inicial=codigo_limpio,
+                                         usuario=self.usuario)
                     if dlg.exec():
                         self._actualizar_autocompletado()
                         nuevo_prod = self.session.query(Producto).filter_by(codigo_barras=codigo_limpio, activo=True).first()

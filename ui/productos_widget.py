@@ -13,15 +13,17 @@ from PyQt5.QtWidgets import (
     QTableWidgetItem, QHeaderView, QDialog, QFormLayout,
     QComboBox, QDoubleSpinBox, QCheckBox, QMessageBox,
     QAbstractItemView, QFrame, QSpinBox, QApplication,
-    QShortcut, QStyledItemDelegate,
+    QShortcut, QStyledItemDelegate, QInputDialog,
 )
 
 from database import SessionLocal
 from models.producto import Producto
 from models.categoria import Categoria
+from models.ajuste_inventario import AjusteInventario
 from config import CURRENCY
 from ui.styles import PALETTE, normalizar_botones, igualar_fila
 from services.barcode_service import normalizar_codigo_barras, consultar_producto_online
+from services.inventario_service import ajustar_stock
 
 
 class ReconocimientoBarcodeWorker(QThread):
@@ -43,11 +45,13 @@ class ReconocimientoBarcodeWorker(QThread):
 class ProductoDialog(QDialog):
     """Formulario para crear / editar un producto con soporte de escaneo inteligente."""
 
-    def __init__(self, session, producto=None, parent=None, codigo_inicial: str = ""):
+    def __init__(self, session, producto=None, parent=None, codigo_inicial: str = "",
+                 usuario=None):
         super().__init__(parent)
         self.session = session
         self.producto = producto
         self.codigo_inicial = codigo_inicial
+        self.usuario = usuario
         self._worker_reconocimiento: ReconocimientoBarcodeWorker | None = None
 
         self.setWindowTitle("📦 Registrar Producto" if not producto else "✏ Editar Producto")
@@ -395,6 +399,7 @@ class ProductoDialog(QDialog):
         lbl_st = QLabel("STOCK INICIAL")
         lbl_st.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold; letter-spacing: 0.8px; border: none; background: transparent;")
         col_st.addWidget(lbl_st)
+        self.lbl_stock = lbl_st
 
         self.input_stock = QLineEdit("1")
         self.input_stock.setFixedHeight(40)
@@ -673,6 +678,7 @@ class ProductoDialog(QDialog):
         st = p.stock_actual
         st_txt = str(int(st)) if st == int(st) else f"{st:.3f}".rstrip('0').rstrip('.')
         self.input_stock.setText(st_txt)
+        self.lbl_stock.setText("STOCK ACTUAL (CAMBIO CON MOTIVO)")
 
         st_min = p.stock_minimo
         st_min_txt = str(int(st_min)) if st_min == int(st_min) else f"{st_min:.3f}".rstrip('0').rstrip('.')
@@ -681,6 +687,31 @@ class ProductoDialog(QDialog):
         self.chk_activo.setChecked(p.activo)
         self.lbl_scanner_status.setText(f"✓ Editando producto: {p.descripcion}")
         self.lbl_scanner_status.setStyleSheet("color: #38bdf8; font-size: 11px;")
+
+    @staticmethod
+    def _parse_cantidad(texto: str, etiqueta: str, permitir_vacio: bool = True) -> Decimal:
+        """Convierte el texto a Decimal no negativo con máximo 3 decimales.
+
+        Un valor vacío equivale a 0 (si se permite); un texto no numérico,
+        negativo o con más de 3 decimales produce ValueError en lugar de
+        guardarse silenciosamente como 0.
+        """
+        limpio = (texto or "").strip().replace(",", ".")
+        if not limpio:
+            if permitir_vacio:
+                return Decimal("0")
+            raise ValueError(f"{etiqueta} es obligatorio.")
+        try:
+            valor = Decimal(limpio)
+        except Exception:
+            raise ValueError(f"{etiqueta} debe ser un número válido (ej. 10 o 1.5).")
+        if not valor.is_finite():
+            raise ValueError(f"{etiqueta} debe ser un número válido (ej. 10 o 1.5).")
+        if valor < 0:
+            raise ValueError(f"{etiqueta} no puede ser negativo.")
+        if valor != valor.quantize(Decimal("0.001")):
+            raise ValueError(f"{etiqueta} admite como máximo 3 decimales.")
+        return valor
 
     def _guardar(self):
         codigo = normalizar_codigo_barras(self.input_codigo.text())
@@ -700,26 +731,48 @@ class ProductoDialog(QDialog):
             QMessageBox.warning(self, "Error", f"Ya existe un producto con código '{codigo}'.")
             return
 
-        if not self.producto:
+        # Validar cantidades: un número mal escrito da error, no se convierte en 0.
+        try:
+            val_st = self._parse_cantidad(self.input_stock.text(), "El stock")
+            val_min = self._parse_cantidad(self.input_stock_min.text(), "El stock mínimo")
+        except ValueError as e:
+            QMessageBox.warning(self, "Error", str(e))
+            return
+
+        es_nuevo = self.producto is None
+        stock_anterior = Decimal("0") if es_nuevo else Decimal(str(self.producto.stock_actual))
+
+        # Si se edita un producto existente y cambia el stock, pedir motivo y
+        # registrar un ajuste de inventario en lugar de sobrescribir el stock.
+        if not es_nuevo and val_st != stock_anterior:
+            motivo, ok = QInputDialog.getText(
+                self,
+                "Motivo del ajuste de stock",
+                f"El stock de '{self.producto.descripcion}' cambia de "
+                f"{stock_anterior} a {val_st}.\n\n"
+                "Indique el motivo del ajuste (se registrará en el historial):",
+            )
+            if not ok:
+                return
+            motivo = (motivo or "").strip()
+            if not motivo:
+                QMessageBox.warning(
+                    self, "Motivo requerido",
+                    "Debe indicar el motivo para cambiar el stock del producto.",
+                )
+                return
+            if self.usuario is None or getattr(self.usuario, "id", None) is None:
+                QMessageBox.warning(
+                    self, "Usuario requerido",
+                    "Se requiere un usuario autenticado para registrar el ajuste de stock.",
+                )
+                return
+        else:
+            motivo = None
+
+        if es_nuevo:
             self.producto = Producto(codigo_barras=codigo)
             self.session.add(self.producto)
-
-        # Parsear stock ingresado manualmente (acepta '10', '5', '1.5', '0.25', etc.)
-        try:
-            txt_st = self.input_stock.text().strip().replace(",", ".")
-            val_st = Decimal(txt_st) if txt_st else Decimal("0")
-            if val_st < 0:
-                val_st = Decimal("0")
-        except Exception:
-            val_st = Decimal("0")
-
-        try:
-            txt_min = self.input_stock_min.text().strip().replace(",", ".")
-            val_min = Decimal(txt_min) if txt_min else Decimal("0")
-            if val_min < 0:
-                val_min = Decimal("0")
-        except Exception:
-            val_min = Decimal("0")
 
         self.producto.codigo_barras = codigo
         self.producto.descripcion   = desc
@@ -727,13 +780,41 @@ class ProductoDialog(QDialog):
         self.producto.unidad_medida = self.combo_um.currentText()
         self.producto.precio_compra_bs = Decimal(str(self.spin_precio_compra.value()))
         self.producto.precio_venta_bs  = Decimal(str(self.spin_precio_venta.value()))
-        self.producto.stock_actual  = val_st
         self.producto.stock_minimo  = val_min
         self.producto.activo        = self.chk_activo.isChecked()
 
         try:
+            if es_nuevo:
+                # El stock inicial de un producto nuevo se carga una sola vez; los
+                # cambios posteriores obligan a un ajuste con motivo.
+                self.producto.stock_actual = val_st
+            else:
+                self.session.flush()
+                diferencia = val_st - stock_anterior
+                if diferencia != 0:
+                    usuario = self.usuario
+                    if hasattr(self.session, "get"):
+                        usuario_sesion = self.session.get(type(usuario), usuario.id)
+                        if usuario_sesion is not None:
+                            usuario = usuario_sesion
+                    tipo = (
+                        AjusteInventario.TIPO_ENTRADA
+                        if diferencia > 0 else AjusteInventario.TIPO_SALIDA
+                    )
+                    ajustar_stock(
+                        self.session,
+                        usuario,
+                        self.producto,
+                        abs(diferencia),
+                        tipo,
+                        motivo,
+                    )
+
             self.session.commit()
             self.accept()
+        except ValueError as e:
+            self.session.rollback()
+            QMessageBox.warning(self, "Validación", str(e))
         except Exception as e:
             self.session.rollback()
             QMessageBox.critical(self, "Error", f"No se pudo guardar: {e}")
@@ -914,14 +995,15 @@ class ProductosWidget(QWidget):
                 QMessageBox.Yes,
             )
             if resp == QMessageBox.Yes:
-                dlg = ProductoDialog(self.session, parent=self, codigo_inicial=txt)
+                dlg = ProductoDialog(self.session, parent=self, codigo_inicial=txt,
+                                     usuario=self.usuario)
                 if dlg.exec():
                     self.input_buscar.clear()
                     self._cargar_productos()
                     self.datos_actualizados.emit("producto")
 
     def _nuevo_producto(self):
-        dlg = ProductoDialog(self.session, parent=self)
+        dlg = ProductoDialog(self.session, parent=self, usuario=self.usuario)
         if dlg.exec():
             self._cargar_productos(self.input_buscar.text())
             self.datos_actualizados.emit("producto")
@@ -933,7 +1015,7 @@ class ProductosWidget(QWidget):
         prod_id = self.tabla.item(row, 0).data(Qt.UserRole)
         prod = self.session.get(Producto, prod_id)
         if prod:
-            dlg = ProductoDialog(self.session, prod, parent=self)
+            dlg = ProductoDialog(self.session, prod, parent=self, usuario=self.usuario)
             if dlg.exec():
                 self._cargar_productos(self.input_buscar.text())
                 self.datos_actualizados.emit("producto")
