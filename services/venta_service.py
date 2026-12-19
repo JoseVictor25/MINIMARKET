@@ -19,6 +19,12 @@ from sqlalchemy.orm import Session
 from models.caja import SesionCaja
 from models.venta import Venta, DetalleVenta
 from models.producto import Producto
+from services.inventario_service import (
+    agregar_stock_atomico,
+    descontar_stock_atomico,
+    obtener_stock_milesimas,
+    validar_cantidad_positiva,
+)
 
 if TYPE_CHECKING:
     from models.usuario import Usuario
@@ -95,6 +101,8 @@ def registrar_venta(
     :returns:              Venta creada.
     :raises StockInsuficienteError: Si algún producto no tiene stock.
     :raises CajaNoValidaError: Si la caja no existe, está cerrada o es de otro usuario.
+    :raises ValueError: Si la lista está vacía, algún producto está inactivo o
+        alguna cantidad es inválida (<= 0 o más de 3 decimales).
     """
     # 0. Validar propiedad y estado de la caja antes de modificar nada
     if sesion_caja_id is not None:
@@ -108,12 +116,44 @@ def registrar_venta(
                 f"La caja #{sesion_caja_id} no pertenece al usuario que registra la venta."
             )
 
-    # 1. Validar stock antes de modificar nada
+    if usuario is None or getattr(usuario, "id", None) is None:
+        raise ValueError(
+            "Se requiere un usuario autenticado para registrar la venta."
+        )
+
+    if not items:
+        raise ValueError("La venta debe incluir al menos un producto.")
+
+    # 1. Validar todos los ítems antes de modificar nada
+    items_validados: list[tuple[Producto, Decimal, int]] = []
     for item in items:
-        prod: Producto = item["producto"]
-        cant: Decimal  = Decimal(str(item["cantidad"]))
-        if prod.stock_actual < cant:
-            raise StockInsuficienteError(prod, prod.stock_actual, cant)
+        if not isinstance(item, dict):
+            raise ValueError(
+                "Cada ítem de la venta debe indicar producto y cantidad."
+            )
+        prod = item.get("producto")
+        if prod is None or getattr(prod, "id", None) is None:
+            raise ValueError("Hay un ítem sin producto válido.")
+        if not getattr(prod, "activo", False):
+            raise ValueError(
+                f"El producto '{getattr(prod, 'descripcion', '')}' está inactivo "
+                "y no se puede vender."
+            )
+        cant, cant_m = validar_cantidad_positiva(item.get("cantidad"))
+        items_validados.append((prod, cant, cant_m))
+
+    # Comprobación previa para dar un error temprano en el caso normal.
+    # El descuento real es atómico y condicionado en la base de datos.
+    requeridos: dict[int, tuple[Producto, Decimal]] = {}
+    for prod, cant, _ in items_validados:
+        if prod.id in requeridos:
+            prod_prev, total = requeridos[prod.id]
+            requeridos[prod.id] = (prod_prev, total + cant)
+        else:
+            requeridos[prod.id] = (prod, cant)
+    for prod, total in requeridos.values():
+        if prod.stock_actual < total:
+            raise StockInsuficienteError(prod, prod.stock_actual, total)
 
     # 2. Crear cabecera
     venta = Venta(
@@ -132,17 +172,21 @@ def registrar_venta(
     session.add(venta)
     session.flush()  # Obtiene venta.id sin commit
 
-    # 3. Crear detalles y descontar stock
-    for item in items:
-        prod: Producto = item["producto"]
-        cant: Decimal  = Decimal(str(item["cantidad"]))
+    # 3. Crear detalles y descontar stock con UPDATE atómico condicionado
+    for prod, cant, cant_m in items_validados:
+        if not descontar_stock_atomico(session, prod.id, cant_m):
+            disponible_m = obtener_stock_milesimas(session, prod.id)
+            if disponible_m is None:
+                raise ValueError(
+                    f"El producto '{getattr(prod, 'descripcion', '')}' ya no existe."
+                )
+            disponible = Decimal(disponible_m) / 1000
+            raise StockInsuficienteError(prod, disponible, cant)
 
         detalle = DetalleVenta(venta_id=venta.id, producto_id=prod.id)
         detalle.cantidad          = cant
         detalle.precio_unitario_bs = prod.precio_venta_bs
         session.add(detalle)
-
-        prod.stock_actual = prod.stock_actual - cant
 
     return venta
 
@@ -269,11 +313,13 @@ def anular_venta(
                 "No se puede anular una venta de una caja cerrada."
             )
 
-    # Revertir stock
+    # Revertir stock de forma atómica
     for detalle in venta.detalles:
-        prod = session.get(Producto, detalle.producto_id)
-        if prod:
-            prod.stock_actual = prod.stock_actual + detalle.cantidad
+        cantidad_m = int(detalle.cantidad * 1000)
+        if not agregar_stock_atomico(session, detalle.producto_id, cantidad_m):
+            raise VentaNoEditableError(
+                "No se encontró un producto de la venta para revertir el stock."
+            )
 
     venta.estado = Venta.ESTADO_ANULADA
     venta.motivo_anulacion = motivo_limpio

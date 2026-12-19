@@ -770,6 +770,8 @@ class ProductoDialog(QDialog):
         else:
             motivo = None
 
+        activo_nuevo = self.chk_activo.isChecked()
+
         if es_nuevo:
             self.producto = Producto(codigo_barras=codigo)
             self.session.add(self.producto)
@@ -781,7 +783,6 @@ class ProductoDialog(QDialog):
         self.producto.precio_compra_bs = Decimal(str(self.spin_precio_compra.value()))
         self.producto.precio_venta_bs  = Decimal(str(self.spin_precio_venta.value()))
         self.producto.stock_minimo  = val_min
-        self.producto.activo        = self.chk_activo.isChecked()
 
         try:
             if es_nuevo:
@@ -810,6 +811,7 @@ class ProductoDialog(QDialog):
                         motivo,
                     )
 
+            self.producto.activo = activo_nuevo
             self.session.commit()
             self.accept()
         except ValueError as e:

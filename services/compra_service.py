@@ -22,6 +22,11 @@ from sqlalchemy.orm import Session
 
 from models.compra import Compra, DetalleCompra
 from models.producto import Producto
+from services.inventario_service import (
+    agregar_stock_atomico,
+    descontar_stock_atomico,
+    obtener_stock_milesimas,
+)
 
 if TYPE_CHECKING:
     from models.usuario import Usuario
@@ -124,7 +129,10 @@ def registrar_compra(
         detalle.precio_unitario_bs = precio
         session.add(detalle)
 
-        prod.stock_actual = prod.stock_actual + cant
+        if not agregar_stock_atomico(session, prod.id, int(cant * 1000)):
+            raise ValueError(
+                f"El producto '{getattr(prod, 'descripcion', '')}' ya no existe."
+            )
 
         if actualizar_precio_compra:
             prod.precio_compra_bs = precio
@@ -164,16 +172,29 @@ def anular_compra(
         prod = session.get(Producto, detalle.producto_id)
         if prod is None:
             continue
-        if prod.stock_actual < detalle.cantidad:
+        cantidad_m = int(detalle.cantidad * 1000)
+        disponible_m = obtener_stock_milesimas(session, prod.id)
+        if disponible_m is not None and disponible_m < cantidad_m:
             raise ValueError(
                 f"No se puede anular la compra: stock insuficiente de "
-                f"'{prod.descripcion}' (disponible={prod.stock_actual}, "
+                f"'{prod.descripcion}' (disponible={Decimal(disponible_m) / 1000}, "
                 f"a revertir={detalle.cantidad})."
             )
-        productos.append((prod, detalle.cantidad))
+        productos.append((prod, detalle.cantidad, cantidad_m))
 
-    for prod, cantidad in productos:
-        prod.stock_actual = prod.stock_actual - cantidad
+    for prod, cantidad, cantidad_m in productos:
+        if not descontar_stock_atomico(session, prod.id, cantidad_m):
+            disponible_m = obtener_stock_milesimas(session, prod.id)
+            disponible = (
+                Decimal(disponible_m) / 1000
+                if disponible_m is not None
+                else Decimal("0")
+            )
+            raise ValueError(
+                f"No se puede anular la compra: stock insuficiente de "
+                f"'{prod.descripcion}' (disponible={disponible}, "
+                f"a revertir={cantidad})."
+            )
 
     compra.estado = Compra.ESTADO_ANULADA
     compra.motivo_anulacion = motivo_limpio
