@@ -3,13 +3,16 @@ models/ajuste_inventario.py – Ajustes manuales de stock con motivo y responsab
 """
 from decimal import Decimal
 from datetime import datetime
-from sqlalchemy import ForeignKey, Integer, String, DateTime
+from sqlalchemy import ForeignKey, Index, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database import Base
 
 
 class AjusteInventario(Base):
     __tablename__ = "ajustes_inventario"
+    __table_args__ = (
+        Index("ix_ajustes_inventario_producto_id", "producto_id"),
+    )
 
     TIPO_ENTRADA = "entrada"
     TIPO_SALIDA  = "salida"

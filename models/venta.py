@@ -6,13 +6,17 @@ El precio_unitario_bs en DetalleVenta preserva el precio histórico.
 """
 from decimal import Decimal
 from datetime import datetime
-from sqlalchemy import Boolean, ForeignKey, Integer, String, DateTime
+from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database import Base
 
 
 class DetalleVenta(Base):
     __tablename__ = "detalle_ventas"
+    __table_args__ = (
+        Index("ix_detalle_ventas_venta_id", "venta_id"),
+        Index("ix_detalle_ventas_producto_id", "producto_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     venta_id: Mapped[int] = mapped_column(ForeignKey("ventas.id", ondelete="CASCADE"), nullable=False)
@@ -51,6 +55,11 @@ class DetalleVenta(Base):
 
 class Venta(Base):
     __tablename__ = "ventas"
+    __table_args__ = (
+        Index("ix_ventas_fecha_estado", "fecha", "estado"),
+        Index("ix_ventas_usuario_id", "usuario_id"),
+        Index("ix_ventas_sesion_caja_id", "sesion_caja_id"),
+    )
 
     # Estados posibles
     ESTADO_COMPLETADA = "completada"

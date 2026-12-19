@@ -80,6 +80,20 @@ _COLUMNAS_COMPRAS = (
 )
 _INDICE_COMPRAS_FACTURA = "uq_compras_proveedor_factura"
 
+# Índices de rendimiento (punto 6). Se crean con IF NOT EXISTS para que
+# también apliquen a bases ya creadas.
+_INDICES_RENDIMIENTO: tuple[tuple[str, str, str], ...] = (
+    ("ix_ventas_fecha_estado", "ventas", "fecha, estado"),
+    ("ix_ventas_usuario_id", "ventas", "usuario_id"),
+    ("ix_ventas_sesion_caja_id", "ventas", "sesion_caja_id"),
+    ("ix_detalle_ventas_venta_id", "detalle_ventas", "venta_id"),
+    ("ix_detalle_ventas_producto_id", "detalle_ventas", "producto_id"),
+    ("ix_compras_fecha", "compras", "fecha"),
+    ("ix_detalle_compras_compra_id", "detalle_compras", "compra_id"),
+    ("ix_ajustes_inventario_producto_id", "ajustes_inventario", "producto_id"),
+    ("ix_productos_codigo_barras", "productos", "codigo_barras"),
+)
+
 
 def _tabla_existe(conn, tabla: str) -> bool:
     res = conn.execute(
@@ -100,6 +114,14 @@ def _indice_existe(conn, nombre: str) -> bool:
 def _columnas_tabla(conn, tabla: str) -> set[str]:
     res = conn.execute(text(f"PRAGMA table_info({tabla})")).fetchall()
     return {row[1] for row in res}
+
+
+def _indices_rendimiento_faltantes(conn) -> list[tuple[str, str, str]]:
+    faltantes = []
+    for nombre, tabla, columnas in _INDICES_RENDIMIENTO:
+        if _tabla_existe(conn, tabla) and not _indice_existe(conn, nombre):
+            faltantes.append((nombre, tabla, columnas))
+    return faltantes
 
 
 def _hay_migraciones_pendientes(conn) -> bool:
@@ -124,6 +146,8 @@ def _hay_migraciones_pendientes(conn) -> bool:
             return True
         if not _indice_existe(conn, _INDICE_COMPRAS_FACTURA):
             return True
+    if _indices_rendimiento_faltantes(conn):
+        return True
     return False
 
 
@@ -208,6 +232,11 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
                     f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDICE_COMPRAS_FACTURA} "
                     "ON compras (proveedor_id, numero_factura)"
                 ))
+
+        for nombre, tabla, columnas in _indices_rendimiento_faltantes(conn):
+            conn.execute(text(
+                f"CREATE INDEX IF NOT EXISTS {nombre} ON {tabla} ({columnas})"
+            ))
 
     return respaldo
 

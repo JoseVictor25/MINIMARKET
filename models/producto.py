@@ -6,7 +6,7 @@ para evitar errores de punto flotante.  Las propiedades .precio_*
 devuelven Decimal para uso en la lógica de negocio.
 """
 from decimal import Decimal
-from sqlalchemy import ForeignKey, Integer, String
+from sqlalchemy import ForeignKey, Index, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database import Base
 
@@ -27,6 +27,9 @@ def _de_centavos(centavos: int | None) -> Decimal:
 
 class Producto(Base):
     __tablename__ = "productos"
+    __table_args__ = (
+        Index("ix_productos_codigo_barras", "codigo_barras"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     codigo_barras: Mapped[str] = mapped_column(String(50), unique=True, nullable=False)

@@ -10,6 +10,9 @@ from database import Base
 
 class DetalleCompra(Base):
     __tablename__ = "detalle_compras"
+    __table_args__ = (
+        Index("ix_detalle_compras_compra_id", "compra_id"),
+    )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     compra_id: Mapped[int] = mapped_column(ForeignKey("compras.id", ondelete="CASCADE"), nullable=False)
@@ -47,6 +50,7 @@ class Compra(Base):
     __tablename__ = "compras"
     __table_args__ = (
         Index("uq_compras_proveedor_factura", "proveedor_id", "numero_factura", unique=True),
+        Index("ix_compras_fecha", "fecha"),
     )
 
     ESTADO_COMPLETADA = "completada"
