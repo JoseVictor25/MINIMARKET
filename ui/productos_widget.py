@@ -21,6 +21,7 @@ from sqlalchemy.orm import joinedload
 
 from database import SessionLocal
 from models.producto import Producto
+from models.presentacion import Presentacion, UNIDAD
 from models.categoria import Categoria
 from models.ajuste_inventario import AjusteInventario
 from config import CURRENCY, PAGE_SIZE
@@ -56,10 +57,11 @@ class ProductoDialog(QDialog):
         self.codigo_inicial = codigo_inicial
         self.usuario = usuario
         self._worker_reconocimiento: ReconocimientoBarcodeWorker | None = None
+        self._presentaciones: list[dict] = []
 
         self.setWindowTitle("📦 Registrar Producto" if not producto else "✏ Editar Producto")
-        self.setMinimumWidth(440)
-        self.resize(560, self.height())
+        self.setMinimumWidth(480)
+        self.resize(600, self.height())
         self._build_ui()
         normalizar_botones(self)
         igualar_fila(self._btn_row, self._btn_cancel, self.btn_save,
@@ -67,9 +69,14 @@ class ProductoDialog(QDialog):
 
         if producto:
             self._cargar_datos()
-        elif codigo_inicial:
-            self.input_codigo.setText(codigo_inicial)
-            QTimer.singleShot(100, self._procesar_codigo_escaneado)
+        else:
+            self._presentaciones = [
+                {"id": None, "nombre": UNIDAD, "unidades": 1}
+            ]
+            self._refrescar_tabla_presentaciones()
+            if codigo_inicial:
+                self.input_codigo.setText(codigo_inicial)
+                QTimer.singleShot(100, self._procesar_codigo_escaneado)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -482,6 +489,112 @@ class ProductoDialog(QDialog):
 
         root.addWidget(card_num)
 
+        # ── Card 3: Presentaciones de compra ──────────────────────────
+        card_pres = QFrame()
+        card_pres.setStyleSheet("""
+            QFrame {
+                background: #16202e;
+                border: 1px solid #283548;
+                border-radius: 12px;
+            }
+        """)
+        lay_pres = QVBoxLayout(card_pres)
+        lay_pres.setContentsMargins(16, 12, 16, 12)
+        lay_pres.setSpacing(8)
+
+        lbl_pres = QLabel("PRESENTACIONES DE COMPRA")
+        lbl_pres.setStyleSheet("color: #94a3b8; font-size: 11px; font-weight: bold; letter-spacing: 0.8px; border: none; background: transparent;")
+        lay_pres.addWidget(lbl_pres)
+
+        lbl_pres_nota = QLabel(
+            "El stock y las ventas se manejan en unidades. Las presentaciones "
+            "(caja, six pack, etc.) solo se usan al registrar compras."
+        )
+        lbl_pres_nota.setWordWrap(True)
+        lbl_pres_nota.setStyleSheet("color: #94a3b8; font-size: 11px; border: none; background: transparent;")
+        lay_pres.addWidget(lbl_pres_nota)
+
+        self.tabla_presentaciones = QTableWidget(0, 3)
+        self.tabla_presentaciones.setHorizontalHeaderLabels([
+            "Presentación", "Unidades por empaque", ""
+        ])
+        self.tabla_presentaciones.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
+        self.tabla_presentaciones.setColumnWidth(1, 150)
+        self.tabla_presentaciones.setColumnWidth(2, 90)
+        self.tabla_presentaciones.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tabla_presentaciones.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tabla_presentaciones.verticalHeader().setVisible(False)
+        self.tabla_presentaciones.setMaximumHeight(135)
+        self.tabla_presentaciones.setStyleSheet("""
+            QTableWidget {
+                background: #101722;
+                color: #f1f5f9;
+                border: 1px solid #2e3c50;
+                border-radius: 6px;
+                gridline-color: #1e293b;
+            }
+            QHeaderView::section {
+                background: #1e293b;
+                color: #94a3b8;
+                font-size: 11px;
+                font-weight: bold;
+                border: none;
+                padding: 4px;
+            }
+        """)
+        lay_pres.addWidget(self.tabla_presentaciones)
+
+        row_pres = QHBoxLayout()
+        row_pres.setSpacing(8)
+        self.input_pres_nombre = QLineEdit()
+        self.input_pres_nombre.setFixedHeight(34)
+        self.input_pres_nombre.setPlaceholderText("Ej. Caja, Six pack...")
+        self.input_pres_nombre.setStyleSheet("""
+            QLineEdit {
+                font-size: 12px;
+                padding: 4px 10px;
+                background: #101722;
+                border: 1.5px solid #2e3c50;
+                border-radius: 6px;
+                color: #ffffff;
+            }
+            QLineEdit:focus { border: 2px solid #0ea5e9; }
+        """)
+        self.input_pres_nombre.returnPressed.connect(self._agregar_presentacion)
+        row_pres.addWidget(self.input_pres_nombre, 1)
+
+        self.spin_pres_unidades = QSpinBox()
+        self.spin_pres_unidades.setFixedHeight(34)
+        self.spin_pres_unidades.setFixedWidth(110)
+        self.spin_pres_unidades.setMinimum(1)
+        self.spin_pres_unidades.setMaximum(100000)
+        self.spin_pres_unidades.setValue(6)
+        self.spin_pres_unidades.setPrefix("x ")
+        self.spin_pres_unidades.setToolTip("Unidades contenidas en una presentación")
+        row_pres.addWidget(self.spin_pres_unidades)
+
+        self.btn_agregar_presentacion = QPushButton("+ Agregar")
+        self.btn_agregar_presentacion.setFixedHeight(34)
+        self.btn_agregar_presentacion.setAutoDefault(False)
+        self.btn_agregar_presentacion.setCursor(Qt.PointingHandCursor)
+        self.btn_agregar_presentacion.setStyleSheet("""
+            QPushButton {
+                background: #0284c7;
+                color: #ffffff;
+                border: none;
+                border-radius: 6px;
+                padding: 0 12px;
+                font-size: 12px;
+                font-weight: bold;
+            }
+            QPushButton:hover { background: #0ea5e9; }
+        """)
+        self.btn_agregar_presentacion.clicked.connect(self._agregar_presentacion)
+        row_pres.addWidget(self.btn_agregar_presentacion)
+        lay_pres.addLayout(row_pres)
+
+        root.addWidget(card_pres)
+
         # ── Botones de Acción (Footer) ─────────────────────────────────
         btn_row = QHBoxLayout()
         btn_row.setSpacing(12)
@@ -690,6 +803,187 @@ class ProductoDialog(QDialog):
         self.chk_activo.setChecked(p.activo)
         self.lbl_scanner_status.setText(f"✓ Editando producto: {p.descripcion}")
         self.lbl_scanner_status.setStyleSheet("color: #38bdf8; font-size: 11px;")
+        self._cargar_presentaciones()
+
+    # ── Presentaciones de compra ─────────────────────────────────────────
+    def _cargar_presentaciones(self):
+        """Carga las presentaciones guardadas; 'Unidad' siempre está presente."""
+        self._presentaciones = []
+        prod_id = getattr(self.producto, "id", None)
+        if prod_id is not None:
+            filas = (
+                self.session.query(Presentacion)
+                .filter_by(producto_id=prod_id)
+                .order_by(Presentacion.id)
+                .all()
+            )
+            for pres in filas:
+                self._presentaciones.append({
+                    "id": pres.id,
+                    "nombre": pres.nombre,
+                    "unidades": int(pres.unidades_por_presentacion or 1),
+                })
+        if not any(
+            str(d.get("nombre", "")).strip().casefold() == UNIDAD.casefold()
+            for d in self._presentaciones
+        ):
+            self._presentaciones.insert(0, {
+                "id": None, "nombre": UNIDAD, "unidades": 1
+            })
+        self._refrescar_tabla_presentaciones()
+
+    def _refrescar_tabla_presentaciones(self):
+        if not hasattr(self, "tabla_presentaciones"):
+            return
+        self.tabla_presentaciones.setRowCount(len(self._presentaciones))
+        for i, datos in enumerate(self._presentaciones):
+            es_unidad = (
+                str(datos.get("nombre", "")).strip().casefold() == UNIDAD.casefold()
+            )
+            it_nom = QTableWidgetItem(str(datos.get("nombre", "")))
+            self.tabla_presentaciones.setItem(i, 0, it_nom)
+            it_uni = QTableWidgetItem(str(int(datos.get("unidades", 1))))
+            it_uni.setTextAlignment(Qt.AlignCenter)
+            self.tabla_presentaciones.setItem(i, 1, it_uni)
+            if es_unidad:
+                it_fija = QTableWidgetItem("Fija")
+                it_fija.setTextAlignment(Qt.AlignCenter)
+                it_fija.setForeground(Qt.gray)
+                self.tabla_presentaciones.setItem(i, 2, it_fija)
+            else:
+                btn = QPushButton("Quitar")
+                btn.setAutoDefault(False)
+                btn.setCursor(Qt.PointingHandCursor)
+                btn.setStyleSheet("""
+                    QPushButton {
+                        background: #991b1b;
+                        color: #ffffff;
+                        border: 1px solid #f87171;
+                        border-radius: 5px;
+                        font-size: 11px;
+                        font-weight: bold;
+                        padding: 2px 6px;
+                    }
+                    QPushButton:hover { background: #7f1d1d; }
+                """)
+                btn.clicked.connect(lambda _, fila=i: self._quitar_presentacion(fila))
+                self.tabla_presentaciones.setCellWidget(i, 2, btn)
+
+    def _agregar_presentacion(self):
+        nombre = self.input_pres_nombre.text().strip()
+        if not nombre:
+            QMessageBox.warning(self, "Presentación", "Ingrese el nombre de la presentación.")
+            self.input_pres_nombre.setFocus()
+            return
+        if nombre.casefold() == UNIDAD.casefold():
+            QMessageBox.warning(
+                self, "Presentación",
+                f"'{UNIDAD}' ya existe y no se puede agregar ni modificar.",
+            )
+            return
+        if len(nombre) > 60:
+            QMessageBox.warning(
+                self, "Presentación",
+                "El nombre de la presentación admite como máximo 60 caracteres.",
+            )
+            return
+        for datos in self._presentaciones:
+            if str(datos.get("nombre", "")).strip().casefold() == nombre.casefold():
+                QMessageBox.warning(
+                    self, "Presentación",
+                    f"Ya existe una presentación llamada '{nombre}' para este producto.",
+                )
+                return
+        unidades = int(self.spin_pres_unidades.value())
+        if unidades <= 0:
+            QMessageBox.warning(
+                self, "Presentación",
+                "Las unidades por empaque deben ser un número entero mayor a 0.",
+            )
+            return
+        self._presentaciones.append({
+            "id": None, "nombre": nombre, "unidades": unidades
+        })
+        self._refrescar_tabla_presentaciones()
+        self.input_pres_nombre.clear()
+        self.spin_pres_unidades.setValue(6)
+        self.input_pres_nombre.setFocus()
+
+    def _quitar_presentacion(self, indice: int):
+        if not (0 <= indice < len(self._presentaciones)):
+            return
+        datos = self._presentaciones[indice]
+        if str(datos.get("nombre", "")).strip().casefold() == UNIDAD.casefold():
+            return
+        del self._presentaciones[indice]
+        self._refrescar_tabla_presentaciones()
+
+    def _guardar_presentaciones(self):
+        """Sincroniza las presentaciones del producto en la sesión activa."""
+        prod_id = getattr(self.producto, "id", None)
+        if prod_id is None:
+            raise ValueError("El producto debe guardarse antes de sus presentaciones.")
+        existentes = (
+            self.session.query(Presentacion)
+            .filter_by(producto_id=prod_id)
+            .order_by(Presentacion.id)
+            .all()
+        )
+        por_id = {p.id: p for p in existentes}
+        deseadas = list(self._presentaciones)
+        if not any(
+            str(d.get("nombre", "")).strip().casefold() == UNIDAD.casefold()
+            for d in deseadas
+        ):
+            deseadas.insert(0, {"id": None, "nombre": UNIDAD, "unidades": 1})
+
+        conservar: set[int] = set()
+        nombres_vistos: set[str] = set()
+        for datos in deseadas:
+            nombre = str(datos.get("nombre", "")).strip()
+            if not nombre or nombre.casefold() in nombres_vistos:
+                continue
+            nombres_vistos.add(nombre.casefold())
+            es_unidad = nombre.casefold() == UNIDAD.casefold()
+            unidades = 1 if es_unidad else int(datos.get("unidades", 1))
+            if not es_unidad and unidades <= 0:
+                raise ValueError(
+                    f"Las unidades por empaque de '{nombre}' deben ser mayores a 0."
+                )
+            obj = por_id.get(datos.get("id"))
+            if obj is None:
+                obj = next(
+                    (p for p in existentes
+                     if p.nombre.strip().casefold() == nombre.casefold()),
+                    None,
+                )
+            if obj is not None:
+                if str(obj.nombre).strip().casefold() != UNIDAD.casefold() or es_unidad:
+                    obj.nombre = UNIDAD if es_unidad else nombre
+                    obj.unidades_por_presentacion = unidades
+                conservar.add(obj.id)
+            else:
+                nuevo = Presentacion(
+                    producto_id=prod_id,
+                    nombre=UNIDAD if es_unidad else nombre,
+                    unidades_por_presentacion=unidades,
+                )
+                self.session.add(nuevo)
+                self.session.flush()
+                conservar.add(nuevo.id)
+                por_id[nuevo.id] = nuevo
+
+        for obj in existentes:
+            if obj.id in conservar:
+                continue
+            if obj.es_unidad or str(obj.nombre).strip().casefold() == UNIDAD.casefold():
+                continue
+            if getattr(obj, "detalles_compra", None):
+                raise ValueError(
+                    f"No se puede eliminar la presentación '{obj.nombre}' porque "
+                    "tiene compras registradas."
+                )
+            self.session.delete(obj)
 
     @staticmethod
     def _parse_cantidad(texto: str, etiqueta: str, permitir_vacio: bool = True) -> Decimal:
@@ -815,6 +1109,8 @@ class ProductoDialog(QDialog):
                     )
 
             self.producto.activo = activo_nuevo
+            self.session.flush()
+            self._guardar_presentaciones()
             self.session.commit()
             self.accept()
         except ValueError as e:

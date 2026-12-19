@@ -285,7 +285,7 @@ def _datos_inventario(productos: Sequence[Producto]):
     total_ganancia = Decimal("0.00")
 
     for p in productos:
-        pc = p.precio_compra_bs
+        pc = p.costo_promedio_bs
         pv = p.precio_venta_bs
         ganancia_u = pv - pc
         margen = (ganancia_u / pc * 100) if pc > 0 else Decimal("0.0")

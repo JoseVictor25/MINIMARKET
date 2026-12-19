@@ -931,7 +931,7 @@ class InventarioWidget(QWidget):
 
         for p in self._productos_cache:
             st = p.stock_actual
-            pc = p.precio_compra_bs
+            pc = p.costo_promedio_bs
             pv = p.precio_venta_bs
 
             # Acumuladores de valor
@@ -1015,7 +1015,7 @@ class InventarioWidget(QWidget):
         for i, p in enumerate(productos):
             st = p.stock_actual
             s_min = p.stock_minimo
-            pc = p.precio_compra_bs
+            pc = p.costo_promedio_bs
             pv = p.precio_venta_bs
             ganancia_u = pv - pc
             margen_u = (ganancia_u / pc * 100) if pc > 0 else Decimal("0.0")
@@ -1141,7 +1141,7 @@ class InventarioWidget(QWidget):
         for p in criticos:
             # Faltante para alcanzar el mínimo más un margen sugerido del 20%
             faltante = max(Decimal("0.0"), p.stock_minimo - p.stock_actual)
-            capital_sugerido += (faltante * p.precio_compra_bs)
+            capital_sugerido += (faltante * p.costo_promedio_bs)
 
         self.lbl_rep_info.setText(f"Se encontraron {len(criticos)} producto(s) que requieren reposición urgente:")
         self.lbl_rep_costo.setText(f"Inversión necesaria para reposición: {CURRENCY} {capital_sugerido:,.2f}")
@@ -1153,7 +1153,7 @@ class InventarioWidget(QWidget):
         for i, p in enumerate(criticos):
             st = p.stock_actual
             s_min = p.stock_minimo
-            pc = p.precio_compra_bs
+            pc = p.costo_promedio_bs
             faltante = max(Decimal("0.0"), s_min - st)
 
             # Nivel

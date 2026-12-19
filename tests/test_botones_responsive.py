@@ -183,11 +183,12 @@ def test_quitar_compra_cabe_en_su_celda(tmp_path):
             dialogo.show()
             app.processEvents()
 
+            col_accion = dialogo.COL_ACCION
             for row in range(2):
-                celda = dialogo.tabla.cellWidget(row, 5)
+                celda = dialogo.tabla.cellWidget(row, col_accion)
                 boton = celda.findChild(QPushButton)
                 margen = celda.layout().contentsMargins()
-                assert dialogo.tabla.columnWidth(5) == 110
+                assert dialogo.tabla.columnWidth(col_accion) == 110
                 assert dialogo.tabla.rowHeight(row) == 40
                 assert (margen.left(), margen.top(), margen.right(), margen.bottom()) == (6, 4, 6, 4)
                 assert boton.width() <= celda.width() - margen.left() - margen.right()
@@ -199,7 +200,7 @@ def test_quitar_compra_cabe_en_su_celda(tmp_path):
                 dialogo.resize(ancho, 700)
                 app.processEvents()
                 for row in range(2):
-                    celda = dialogo.tabla.cellWidget(row, 5)
+                    celda = dialogo.tabla.cellWidget(row, col_accion)
                     boton = celda.findChild(QPushButton)
                     rect_celda = QRect(celda.mapTo(dialogo.tabla, QPoint(0, 0)), celda.size())
                     rect_boton = QRect(boton.mapTo(dialogo.tabla, QPoint(0, 0)), boton.size())
@@ -209,7 +210,7 @@ def test_quitar_compra_cabe_en_su_celda(tmp_path):
             # Comprobar que el contenedor no pinta fondo opaco (#111827)
             img = dialogo.tabla.grab().toImage()
             for row in range(2):
-                celda = dialogo.tabla.cellWidget(row, 5)
+                celda = dialogo.tabla.cellWidget(row, col_accion)
                 assert "background: transparent" in celda.styleSheet()
                 assert celda.objectName() == "celda_accion"
                 pt = celda.mapTo(dialogo.tabla, QPoint(2, 2))
@@ -219,13 +220,13 @@ def test_quitar_compra_cabe_en_su_celda(tmp_path):
             dialogo._refrescar_tabla()
             app.processEvents()
             for row in range(2):
-                celda = dialogo.tabla.cellWidget(row, 5)
+                celda = dialogo.tabla.cellWidget(row, col_accion)
                 boton = celda.findChild(QPushButton)
                 rect_celda = QRect(celda.mapTo(dialogo.tabla, QPoint(0, 0)), celda.size())
                 rect_boton = QRect(boton.mapTo(dialogo.tabla, QPoint(0, 0)), boton.size())
                 assert rect_celda.contains(rect_boton)
 
-            boton0 = dialogo.tabla.cellWidget(0, 5).findChild(QPushButton)
+            boton0 = dialogo.tabla.cellWidget(0, col_accion).findChild(QPushButton)
             assert boton0.grab().toImage().pixelColor(10, 7).name() == "#991b1b"
             # El plugin offscreen no siempre traslada el cursor con escala fraccionaria.
             if os.environ.get("QT_SCALE_FACTOR", "1") == "1":

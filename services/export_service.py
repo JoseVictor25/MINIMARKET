@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import csv
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Sequence
 from xml.sax.saxutils import escape as _xml_escape
@@ -76,8 +76,92 @@ class NumberedCanvas(canvas.Canvas):
 # 1. EXPORTACIÓN DE COMPRAS (EXCEL & PDF)
 # ==============================================================================
 
+def _datos_detalle_compra(d) -> dict:
+    """Normaliza una línea de compra para reportes (admite filas antiguas)."""
+    cantidad = Decimal(str(getattr(d, "cantidad", 0) or 0))
+    precio_presentacion = Decimal(str(getattr(d, "precio_unitario_bs", 0) or 0))
+    factor = int(getattr(d, "unidades_por_presentacion", 1) or 1)
+    if factor <= 0:
+        factor = 1
+    unidades = cantidad * factor
+    total = getattr(d, "total_linea_bs", None)
+    if total is None:
+        total = (cantidad * precio_presentacion).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    total = Decimal(str(total)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    costo_unidad = (
+        (total / unidades).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if unidades > 0 else Decimal("0.00")
+    )
+    presentacion = getattr(d, "presentacion_nombre", None) or "Unidad"
+    return {
+        "producto": d.producto.descripcion if getattr(d, "producto", None) else "-",
+        "presentacion": presentacion,
+        "cantidad": cantidad,
+        "unidades": unidades,
+        "precio_presentacion": precio_presentacion.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        ),
+        "costo_unidad": costo_unidad,
+        "total_linea": total,
+    }
+
+
+def _filas_reporte_compras(compras: Sequence[Compra]) -> list[dict]:
+    """Una fila por línea de compra con presentación, unidades y total de línea."""
+    filas = []
+    for c in compras:
+        prov_nom = c.proveedor.razon_social if c.proveedor else "Sin proveedor"
+        nit = c.proveedor.nit if c.proveedor else "-"
+        detalles = list(getattr(c, "detalles", None) or [])
+        if not detalles:
+            filas.append({
+                "compra_id": c.id,
+                "factura": c.numero_factura,
+                "proveedor": prov_nom,
+                "nit": nit,
+                "fecha": c.fecha.strftime("%d/%m/%Y %H:%M"),
+                "producto": "-",
+                "presentacion": "-",
+                "cantidad": Decimal("0"),
+                "unidades": Decimal("0"),
+                "precio_presentacion": Decimal("0.00"),
+                "costo_unidad": Decimal("0.00"),
+                "total_linea": Decimal("0.00"),
+                "estado": getattr(c, "estado", Compra.ESTADO_COMPLETADA),
+                "observacion": c.observacion or "",
+            })
+            continue
+        for d in detalles:
+            datos = _datos_detalle_compra(d)
+            filas.append({
+                "compra_id": c.id,
+                "factura": c.numero_factura,
+                "proveedor": prov_nom,
+                "nit": nit,
+                "fecha": c.fecha.strftime("%d/%m/%Y %H:%M"),
+                "producto": datos["producto"],
+                "presentacion": datos["presentacion"],
+                "cantidad": datos["cantidad"],
+                "unidades": datos["unidades"],
+                "precio_presentacion": datos["precio_presentacion"],
+                "costo_unidad": datos["costo_unidad"],
+                "total_linea": datos["total_linea"],
+                "estado": getattr(c, "estado", Compra.ESTADO_COMPLETADA),
+                "observacion": c.observacion or "",
+            })
+    return filas
+
+
 def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str: str = "") -> str:
-    """Genera un archivo Excel profesional (.xlsx o .csv compatible) con el listado de compras."""
+    """Genera un archivo Excel profesional (.xlsx o .csv compatible) con las líneas de compra."""
+    filas = _filas_reporte_compras(compras)
+    headers = [
+        "ID Compra", "N° Factura", "Proveedor", "Fecha y Hora", "Producto",
+        "Presentación", "Cant.", "Unidades al stock", f"P. Presentación ({CURRENCY})",
+        f"Costo por unidad ({CURRENCY})", f"Total línea ({CURRENCY})", "Estado",
+    ]
     if not HAS_OPENPYXL:
         if not filepath.lower().endswith(".csv"):
             filepath = str(Path(filepath).with_suffix(".csv"))
@@ -86,14 +170,20 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
             writer.writerow([f"{APP_NAME} - REPORTE DE COMPRAS Y ABASTECIMIENTO"])
             writer.writerow([f"Período: {periodo_str or 'Todos'}", f"Emisión: {datetime.now().strftime('%d/%m/%Y %H:%M')}"])
             writer.writerow([])
-            writer.writerow(["ID", "N° Factura", "Proveedor", "NIT / CI", "Fecha y Hora", f"Total ({CURRENCY})", "Usuario", "Observaciones"])
-            for c in compras:
-                prov = c.proveedor.razon_social if c.proveedor else "-"
-                nit = c.proveedor.nit if c.proveedor else "-"
-                usr = c.usuario.username if c.usuario else "-"
-                writer.writerow([c.id, c.numero_factura, prov, nit, c.fecha.strftime("%d/%m/%Y %H:%M"), f"{c.total_bs:.2f}", usr, c.observacion or ""])
+            writer.writerow(headers)
+            for r in filas:
+                writer.writerow([
+                    r["compra_id"], r["factura"], r["proveedor"], r["fecha"],
+                    r["producto"], r["presentacion"],
+                    f"{r['cantidad']:.3f}".rstrip("0").rstrip("."),
+                    f"{r['unidades']:.3f}".rstrip("0").rstrip("."),
+                    f"{r['precio_presentacion']:.2f}",
+                    f"{r['costo_unidad']:.2f}",
+                    f"{r['total_linea']:.2f}",
+                    str(r["estado"]).upper(),
+                ])
             tot = sum((c.total_bs for c in compras), Decimal("0.00"))
-            writer.writerow(["TOTAL:", "", "", "", "", f"{tot:.2f}", "", ""])
+            writer.writerow(["TOTAL:", "", "", "", "", "", "", "", "", "", f"{tot:.2f}", ""])
         return filepath
 
     wb = openpyxl.Workbook()
@@ -102,7 +192,7 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
     ws.views.sheetView[0].showGridLines = True
 
     # Paleta de colores
-    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")  # Azul noche
+    header_fill = PatternFill(start_color="0F172A", end_color="0F172A", fill_type="solid")
     zebra_fill = PatternFill(start_color="F8FAFC", end_color="F8FAFC", fill_type="solid")
     kpi_fill = PatternFill(start_color="F1F5F9", end_color="F1F5F9", fill_type="solid")
     total_fill = PatternFill(start_color="E2E8F0", end_color="E2E8F0", fill_type="solid")
@@ -122,13 +212,16 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
         right=thin_border_side,
     )
 
+    n_cols = len(headers)
+    last_col_letter = get_column_letter(n_cols)
+
     # ── Título ────────────────────────────────────────────────────────────────
-    ws.merge_cells("A1:G1")
+    ws.merge_cells(f"A1:{last_col_letter}1")
     ws["A1"] = f"{APP_NAME} – REPORTE DE COMPRAS Y ABASTECIMIENTO"
     ws["A1"].font = font_title
     ws["A1"].alignment = Alignment(vertical="center")
 
-    ws.merge_cells("A2:G2")
+    ws.merge_cells(f"A2:{last_col_letter}2")
     info_sub = f"Período: {periodo_str or 'Todos'}  |  Generado: {datetime.now().strftime('%d/%m/%Y %H:%M')}"
     ws["A2"] = info_sub
     ws["A2"].font = font_subtitle
@@ -153,78 +246,66 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
     ws["E4"].alignment = Alignment(horizontal="center")
 
     # ── Encabezados de Tabla ─────────────────────────────────────────────────
-    headers = ["ID", "N° Factura", "Proveedor", "NIT / CI", "Fecha y Hora", f"Total ({CURRENCY})", "Usuario", "Observaciones"]
     row_idx = 6
-
     for col_idx, h in enumerate(headers, start=1):
-        c = ws.cell(row=row_idx, column=col_idx, value=h)
-        c.font = font_header
-        c.fill = header_fill
-        c.alignment = Alignment(horizontal="center" if col_idx in (1, 2, 4, 5) else ("right" if col_idx == 6 else "left"), vertical="center")
-        c.border = border_cell
-    ws.row_dimensions[row_idx].height = 24
+        cell = ws.cell(row=row_idx, column=col_idx, value=h)
+        cell.font = font_header
+        cell.fill = header_fill
+        cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        cell.border = border_cell
+    ws.row_dimensions[row_idx].height = 28
 
     # ── Datos ─────────────────────────────────────────────────────────────────
-    for c_item in compras:
+    for r in filas:
         row_idx += 1
         ws.row_dimensions[row_idx].height = 20
-        nit = c_item.proveedor.nit if c_item.proveedor else "-"
-        prov_nom = c_item.proveedor.razon_social if c_item.proveedor else "Sin proveedor"
-        usr_nom = c_item.usuario.username if c_item.usuario else "-"
-
         vals = [
-            c_item.id,
-            c_item.numero_factura,
-            prov_nom,
-            nit,
-            c_item.fecha.strftime("%d/%m/%Y %H:%M"),
-            float(c_item.total_bs),
-            usr_nom,
-            c_item.observacion or "",
+            r["compra_id"], r["factura"], r["proveedor"], r["fecha"],
+            r["producto"], r["presentacion"],
+            r["cantidad"], r["unidades"], r["precio_presentacion"],
+            r["costo_unidad"], r["total_linea"], str(r["estado"]).upper(),
         ]
-
         is_zebra = (row_idx % 2 == 0)
         current_fill = zebra_fill if is_zebra else None
-
         for col_idx, val in enumerate(vals, start=1):
             cell = ws.cell(row=row_idx, column=col_idx, value=val)
             cell.font = font_data
             cell.border = border_cell
             if current_fill:
                 cell.fill = current_fill
-
-            if col_idx in (1, 2, 4, 5):
+            if col_idx in (1, 2, 4, 6, 7, 12):
                 cell.alignment = Alignment(horizontal="center", vertical="center")
-            elif col_idx == 6:
+            elif col_idx in (8, 9, 10, 11):
                 cell.alignment = Alignment(horizontal="right", vertical="center")
-                cell.number_format = "#,##0.00"
             else:
                 cell.alignment = Alignment(horizontal="left", vertical="center")
+            if col_idx in (9, 10, 11):
+                cell.number_format = "#,##0.00"
+            elif col_idx in (7, 8):
+                cell.number_format = "#,##0.###"
 
     # ── Fila de Totales ───────────────────────────────────────────────────────
     row_idx += 1
     ws.row_dimensions[row_idx].height = 22
-    ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=5)
+    ws.merge_cells(start_row=row_idx, start_column=1, end_row=row_idx, end_column=n_cols - 2)
     total_lbl = ws.cell(row=row_idx, column=1, value="TOTAL GENERAL:")
     total_lbl.font = font_total
     total_lbl.alignment = Alignment(horizontal="right", vertical="center")
     total_lbl.fill = total_fill
 
-    for ci in range(1, 6):
+    for ci in range(1, n_cols - 1):
         ws.cell(row=row_idx, column=ci).border = border_total
         ws.cell(row=row_idx, column=ci).fill = total_fill
 
-    tot_val = ws.cell(row=row_idx, column=6, value=float(total_monto))
+    tot_val = ws.cell(row=row_idx, column=n_cols - 1, value=total_monto)
     tot_val.font = Font(name="Calibri", size=11, bold=True, color="059669")
     tot_val.alignment = Alignment(horizontal="right", vertical="center")
     tot_val.number_format = "#,##0.00"
     tot_val.border = border_total
     tot_val.fill = total_fill
 
-    ws.cell(row=row_idx, column=7).border = border_total
-    ws.cell(row=row_idx, column=7).fill = total_fill
-    ws.cell(row=row_idx, column=8).border = border_total
-    ws.cell(row=row_idx, column=8).fill = total_fill
+    ws.cell(row=row_idx, column=n_cols).border = border_total
+    ws.cell(row=row_idx, column=n_cols).fill = total_fill
 
     # Ajuste de ancho de columnas
     for col in ws.columns:
@@ -234,7 +315,7 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
             val_str = str(cell.value or "")
             if len(val_str) > max_len and cell.row > 3:
                 max_len = len(val_str)
-        ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
+        ws.column_dimensions[col_letter].width = max(min(max_len + 4, 45), 11)
 
     wb.save(filepath)
     return filepath
@@ -242,6 +323,7 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
 
 def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: str = "") -> str:
     """Genera un archivo PDF profesional (.pdf) en orientación apaisada para Compras."""
+    filas = _filas_reporte_compras(compras)
     doc = SimpleDocTemplate(
         filepath,
         pagesize=landscape(A4),
@@ -273,8 +355,8 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
         "THStyle",
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
-        fontSize=9,
-        leading=11,
+        fontSize=7.5,
+        leading=9,
         textColor=colors.white,
         alignment=1,  # Centro
     )
@@ -282,20 +364,12 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
         "TDStyle",
         parent=styles["Normal"],
         fontName="Helvetica",
-        fontSize=8.5,
-        leading=11,
+        fontSize=7.5,
+        leading=9,
         textColor=colors.HexColor("#1e293b"),
     )
-    td_center = ParagraphStyle(
-        "TDCenter",
-        parent=td_style,
-        alignment=1,
-    )
-    td_right = ParagraphStyle(
-        "TDRight",
-        parent=td_style,
-        alignment=2,
-    )
+    td_center = ParagraphStyle("TDCenter", parent=td_style, alignment=1)
+    td_right = ParagraphStyle("TDRight", parent=td_style, alignment=2)
     td_bold_right = ParagraphStyle(
         "TDBoldRight",
         parent=td_style,
@@ -347,62 +421,54 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
     elements.append(t_kpis)
     elements.append(Spacer(1, 5 * mm))
 
-    # ── Tabla de Compras ──────────────────────────────────────────────────────
-    col_widths = [14 * mm, 32 * mm, 68 * mm, 28 * mm, 34 * mm, 32 * mm, 30 * mm, 31 * mm]
-    table_rows = [
-        [
-            Paragraph("<b>ID</b>", th_style),
-            Paragraph("<b>N° Factura</b>", th_style),
-            Paragraph("<b>Proveedor</b>", th_style),
-            Paragraph("<b>NIT/CI</b>", th_style),
-            Paragraph("<b>Fecha y Hora</b>", th_style),
-            Paragraph(f"<b>Total ({CURRENCY})</b>", th_style),
-            Paragraph("<b>Usuario</b>", th_style),
-            Paragraph("<b>Observación</b>", th_style),
-        ]
+    # ── Tabla de Compras (una fila por línea, con presentación y unidades) ────
+    encabezados = [
+        "ID Compra", "N° Factura", "Proveedor", "Fecha y Hora", "Producto",
+        "Presentación", "Cant.", "Unidades al stock", f"P. Present. ({CURRENCY})",
+        f"Costo unit. ({CURRENCY})", f"Total línea ({CURRENCY})", "Estado",
     ]
+    table_rows = [[Paragraph(f"<b>{_texto_pdf(h)}</b>", th_style) for h in encabezados]]
 
-    for c in compras:
-        prov_nom = c.proveedor.razon_social if c.proveedor else "-"
-        nit = c.proveedor.nit if c.proveedor else "-"
-        usr = c.usuario.username if c.usuario else "-"
-
+    for r in filas:
         table_rows.append([
-            Paragraph(str(c.id), td_center),
-            Paragraph(c.numero_factura, td_center),
-            Paragraph(prov_nom[:35], td_style),
-            Paragraph(nit, td_center),
-            Paragraph(c.fecha.strftime("%d/%m/%Y %H:%M"), td_center),
-            Paragraph(f"{c.total_bs:,.2f}", td_right),
-            Paragraph(usr, td_center),
-            Paragraph((c.observacion or "-")[:20], td_style),
+            Paragraph(str(r["compra_id"]), td_center),
+            Paragraph(_texto_pdf(r["factura"]), td_center),
+            Paragraph(_texto_pdf(r["proveedor"][:35]), td_style),
+            Paragraph(_texto_pdf(r["fecha"]), td_center),
+            Paragraph(_texto_pdf(r["producto"][:45]), td_style),
+            Paragraph(_texto_pdf(r["presentacion"]), td_center),
+            Paragraph(_cantidad_texto(r["cantidad"]), td_center),
+            Paragraph(_cantidad_texto(r["unidades"]), td_center),
+            Paragraph(f"{r['precio_presentacion']:.2f}", td_right),
+            Paragraph(f"{r['costo_unidad']:.2f}", td_right),
+            Paragraph(f"{r['total_linea']:.2f}", td_right),
+            Paragraph(_texto_pdf(str(r["estado"]).upper()), td_center),
         ])
 
-    # Fila totalizadora
     table_rows.append([
-        Paragraph("<b>TOTAL:</b>", ParagraphStyle("TRTot", fontName="Helvetica-Bold", fontSize=9, alignment=2, textColor=colors.HexColor("#0f172a"))),
-        "", "", "", "",
+        Paragraph("<b>TOTAL:</b>", ParagraphStyle("TRTot", fontName="Helvetica-Bold", fontSize=8.5, alignment=2, textColor=colors.HexColor("#0f172a"))),
+        "", "", "", "", "", "", "", "", "",
         Paragraph(f"<b>{CURRENCY} {total_monto:,.2f}</b>", td_bold_right),
-        "", "",
+        "",
     ])
 
+    col_widths = [11 * mm, 24 * mm, 42 * mm, 25 * mm, 48 * mm, 24 * mm, 11 * mm, 14 * mm, 20 * mm, 18 * mm, 18 * mm, 14 * mm]
     t_data = Table(table_rows, colWidths=col_widths, repeatRows=1)
     t_style = [
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#0f172a")),
         ('BOX', (0, 0), (-1, -1), 0.7, colors.HexColor("#cbd5e1")),
         ('INNERGRID', (0, 0), (-1, -2), 0.3, colors.HexColor("#e2e8f0")),
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('TOPPADDING', (0, 0), (-1, -1), 4),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
-        ('SPAN', (0, -1), (4, -1)),  # Unir para etiqueta TOTAL
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ('SPAN', (0, -1), (9, -1)),
         ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor("#f1f5f9")),
         ('LINEABOVE', (0, -1), (-1, -1), 1, colors.HexColor("#0f172a")),
     ]
 
-    # Filas alternas
-    for r in range(1, len(table_rows) - 1):
-        if r % 2 == 0:
-            t_style.append(('BACKGROUND', (0, r), (-1, r), colors.HexColor("#f8fafc")))
+    for r_idx in range(1, len(table_rows) - 1):
+        if r_idx % 2 == 0:
+            t_style.append(('BACKGROUND', (0, r_idx), (-1, r_idx), colors.HexColor("#f8fafc")))
 
     t_data.setStyle(TableStyle(t_style))
     elements.append(t_data)

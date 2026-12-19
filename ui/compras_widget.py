@@ -7,7 +7,8 @@ import os
 import calendar
 import unicodedata
 from datetime import datetime, date
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP, ROUND_CEILING
+from types import SimpleNamespace
 
 from PyQt5.QtCore import Qt, QDate, QEvent, QSize, QTimer, QStringListModel, pyqtSignal
 from PyQt5.QtGui import QFont, QColor, QIcon, QPainter, QPen, QPixmap
@@ -17,7 +18,7 @@ from PyQt5.QtWidgets import (
     QHeaderView, QDialog, QFormLayout, QComboBox,
     QDoubleSpinBox, QMessageBox, QAbstractItemView,
     QFrame, QTextEdit, QSplitter, QDateEdit, QFileDialog,
-    QCompleter, QSizePolicy, QInputDialog,
+    QCompleter, QSizePolicy, QInputDialog, QToolButton, QCheckBox,
 )
 
 from sqlalchemy import String, cast, func, or_
@@ -25,6 +26,7 @@ from sqlalchemy.orm import joinedload
 
 from database import SessionLocal
 from models.compra import Compra, DetalleCompra
+from models.presentacion import Presentacion, UNIDAD
 from models.producto import Producto
 from models.proveedor import Proveedor
 from models.usuario import Usuario
@@ -34,7 +36,7 @@ from services.compra_service import (
     registrar_compra,
 )
 from services.export_service import exportar_compras_excel, exportar_compras_pdf
-from config import CURRENCY, APP_NAME, PAGE_SIZE
+from config import CURRENCY, APP_NAME, PAGE_SIZE, REDONDEO_PRECIO_SUGERIDO
 from ui.styles import PALETTE, BUTTON_METRICS, configurar_calendario_elegante, normalizar_botones, igualar_fila
 from ui.trabajo_async import ControladorTrabajo
 
@@ -87,8 +89,114 @@ def _cargar_compras_para_exportar(session, params: dict) -> list[Compra]:
     )
 
 
+# Última presentación usada por producto (se recuerda durante la sesión de trabajo).
+_ULTIMA_PRESENTACION_POR_PRODUCTO: dict[int, tuple[int | None, str]] = {}
+
+
+def _a_decimal(valor, por_defecto: str = "0") -> Decimal:
+    """Convierte un valor numérico a Decimal de forma segura."""
+    if valor is None:
+        return Decimal(por_defecto)
+    try:
+        return Decimal(str(valor))
+    except Exception:
+        return Decimal(por_defecto)
+
+
+def _formatear_cantidad(valor) -> str:
+    """Formatea una cantidad con hasta 3 decimales, sin ceros sobrantes."""
+    numero = _a_decimal(valor).quantize(Decimal("0.001"))
+    if numero == numero.to_integral_value():
+        return str(int(numero))
+    return f"{numero:.3f}".rstrip("0").rstrip(".")
+
+
+def _formatear_bs(valor) -> str:
+    """Formatea un monto en Bs con un solo separador decimal."""
+    numero = _a_decimal(valor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    return f"{numero:.2f}"
+
+
+def calcular_precio_sugerido(
+    costo_unitario,
+    margen_sobre_costo,
+    paso: Decimal = REDONDEO_PRECIO_SUGERIDO,
+) -> Decimal:
+    """Precio sugerido = costo × (1 + margen), redondeado hacia arriba al paso."""
+    costo = _a_decimal(costo_unitario)
+    margen = _a_decimal(margen_sobre_costo)
+    if costo <= 0 or margen < 0:
+        return Decimal("0.00")
+    if paso is None or paso <= 0:
+        paso = REDONDEO_PRECIO_SUGERIDO
+    bruto = costo * (Decimal("1") + margen / Decimal("100"))
+    escalones = (bruto / paso).to_integral_value(rounding=ROUND_CEILING)
+    return (escalones * paso).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+
+def _es_presentacion_unidad(presentacion) -> bool:
+    nombre = str(getattr(presentacion, "nombre", "") or "").strip().lower()
+    try:
+        factor = int(getattr(presentacion, "unidades_por_presentacion", 1) or 1)
+    except Exception:
+        factor = 1
+    return nombre == UNIDAD.lower() and factor == 1
+
+
+def _factor_presentacion(presentacion) -> int:
+    try:
+        factor = int(getattr(presentacion, "unidades_por_presentacion", 1) or 1)
+    except Exception:
+        factor = 1
+    return factor if factor > 0 else 1
+
+
+def _datos_item_compra(item: dict) -> dict:
+    """Normaliza un ítem de la compra (incluye ítems antiguos sin presentación)."""
+    prod = item["producto"]
+    cantidad = _a_decimal(item.get("cantidad"), "1")
+    presentacion_nombre = (item.get("presentacion_nombre") or UNIDAD).strip() or UNIDAD
+    factor = int(item.get("unidades_por_presentacion") or 1)
+    if factor <= 0:
+        factor = 1
+    precio_presentacion = _a_decimal(
+        item.get("precio_unitario_bs", item.get("precio_compra_bs", 0))
+    )
+    unidades = cantidad * factor
+    if item.get("total_linea_bs") is not None:
+        total = _a_decimal(item.get("total_linea_bs")).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    else:
+        total = (cantidad * precio_presentacion).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+    costo_unidad = (
+        total / unidades if unidades > 0 else Decimal("0.00")
+    )
+    return {
+        "producto": prod,
+        "presentacion_id": item.get("presentacion_id"),
+        "presentacion_nombre": presentacion_nombre,
+        "unidades_por_presentacion": factor,
+        "cantidad": cantidad,
+        "precio_unitario_bs": precio_presentacion,
+        "total_linea_bs": total,
+        "unidades_stock": unidades,
+        "costo_por_unidad": costo_unidad.quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        ),
+    }
+
+
 class NuevaCompraDialog(QDialog):
-    """Formulario completo para registrar una nueva compra con entrada manual de cantidad y precio."""
+    """Formulario de compra por presentación con vista previa y margen sugerido."""
+
+    COL_ACCION = 8
+
+    MODO_POR_PRESENTACION = "Por presentación"
+    MODO_POR_UNIDAD = "Por unidad"
+    MODO_TOTAL_LINEA = "Total de la línea"
 
     def __init__(self, usuario: Usuario = None, session=None, parent=None):
         super().__init__(parent)
@@ -107,21 +215,45 @@ class NuevaCompraDialog(QDialog):
         self._propia_sesion = real_session is None
         self.session = real_session if real_session is not None else SessionLocal()
         self._items: list[dict] = []
+        self._presentaciones_actuales: list = []
+        self._modo_costo_anterior = self.MODO_POR_PRESENTACION
+        self._costo_promedio_nuevo_vista: Decimal | None = None
         self.setWindowTitle("Registrar Compra")
-        self.setMinimumSize(820, 580)
+        self.setMinimumSize(1040, 620)
+        self.resize(1120, 740)
         self._build_ui()
+
+    def _estilo_label(self) -> str:
+        return "color: #cbd5e1; font-size: 12px; font-weight: 600;"
+
+    def _estilo_input(self) -> str:
+        return """
+            QLineEdit {
+                background-color: #1a2333;
+                color: #ffffff;
+                font-size: 13px;
+                font-weight: bold;
+                border: 1.5px solid #334155;
+                border-radius: 6px;
+                padding: 4px 8px;
+            }
+            QLineEdit:focus {
+                border-color: #0ea5e9;
+                background-color: #1f2b3e;
+            }
+        """
 
     def _build_ui(self):
         root = QVBoxLayout(self)
-        root.setSpacing(12)
+        root.setSpacing(10)
         root.setContentsMargins(18, 18, 18, 18)
 
         # ── Encabezado de la factura ─────────────────────────────────────────
         grp = QFrame()
         grp.setObjectName("card")
         form = QFormLayout(grp)
-        form.setSpacing(10)
-        form.setContentsMargins(14, 14, 14, 14)
+        form.setSpacing(8)
+        form.setContentsMargins(14, 12, 14, 12)
 
         self.combo_prov = QComboBox()
         self.combo_prov.setFixedHeight(34)
@@ -142,16 +274,19 @@ class NuevaCompraDialog(QDialog):
 
         root.addWidget(grp)
 
-        # ── Agregar producto (Entrada Manual) ────────────────────────────────
+        # ── Agregar producto / presentación / costo ──────────────────────────
         agregar_frame = QFrame()
         agregar_frame.setObjectName("card")
-        agregar_lay = QHBoxLayout(agregar_frame)
+        agregar_lay = QVBoxLayout(agregar_frame)
         agregar_lay.setContentsMargins(14, 12, 14, 12)
-        agregar_lay.setSpacing(10)
+        agregar_lay.setSpacing(8)
+
+        fila_producto = QHBoxLayout()
+        fila_producto.setSpacing(8)
 
         lbl_prod = QLabel("Producto:")
-        lbl_prod.setStyleSheet("font-weight: 600;")
-        agregar_lay.addWidget(lbl_prod)
+        lbl_prod.setStyleSheet(self._estilo_label())
+        fila_producto.addWidget(lbl_prod)
 
         self.combo_prod = QComboBox()
         self.combo_prod.setFixedHeight(34)
@@ -195,65 +330,70 @@ class NuevaCompraDialog(QDialog):
             self.combo_prod.lineEdit().installEventFilter(self)
 
         self.combo_prod.currentIndexChanged.connect(self._on_producto_cambiado)
-        agregar_lay.addWidget(self.combo_prod, 1)
+        fila_producto.addWidget(self.combo_prod, 1)
 
-        lbl_cant = QLabel("Cant:")
-        lbl_cant.setStyleSheet("font-weight: 600;")
-        agregar_lay.addWidget(lbl_cant)
+        self.lbl_presentacion = QLabel("Presentación:")
+        self.lbl_presentacion.setStyleSheet(self._estilo_label())
+        fila_producto.addWidget(self.lbl_presentacion)
+
+        self.combo_presentacion = QComboBox()
+        self.combo_presentacion.setFixedHeight(34)
+        self.combo_presentacion.setMinimumWidth(160)
+        fila_producto.addWidget(self.combo_presentacion)
+
+        self.lbl_empaque = QLabel("")
+        self.lbl_empaque.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600;")
+        fila_producto.addWidget(self.lbl_empaque)
+        agregar_lay.addLayout(fila_producto)
+
+        fila_costo = QHBoxLayout()
+        fila_costo.setSpacing(8)
+
+        lbl_cant = QLabel("Cant.:")
+        lbl_cant.setStyleSheet(self._estilo_label())
+        fila_costo.addWidget(lbl_cant)
 
         self.input_cant = QLineEdit()
         self.input_cant.setFixedHeight(34)
-        self.input_cant.setFixedWidth(85)
+        self.input_cant.setFixedWidth(80)
         self.input_cant.setPlaceholderText("1")
         self.input_cant.setText("1")
         self.input_cant.setAlignment(Qt.AlignCenter)
-        self.input_cant.setStyleSheet("""
-            QLineEdit {
-                background-color: #1a2333;
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: bold;
-                border: 1.5px solid #334155;
-                border-radius: 6px;
-                padding: 4px 6px;
-            }
-            QLineEdit:focus {
-                border-color: #0ea5e9;
-                background-color: #1f2b3e;
-            }
-        """)
+        self.input_cant.setStyleSheet(self._estilo_input())
         self.input_cant.returnPressed.connect(lambda: self.input_precio.setFocus())
-        agregar_lay.addWidget(self.input_cant)
+        fila_costo.addWidget(self.input_cant)
 
-        lbl_pr = QLabel(f"P. Compra {CURRENCY}:")
-        lbl_pr.setStyleSheet("font-weight: 600;")
-        agregar_lay.addWidget(lbl_pr)
+        lbl_modo = QLabel("Ingresar costo:")
+        lbl_modo.setStyleSheet(self._estilo_label())
+        fila_costo.addWidget(lbl_modo)
+
+        self.combo_modo_costo = QComboBox()
+        self.combo_modo_costo.setFixedHeight(34)
+        self.combo_modo_costo.setMinimumWidth(170)
+        self.combo_modo_costo.addItems([
+            self.MODO_POR_PRESENTACION,
+            self.MODO_POR_UNIDAD,
+            self.MODO_TOTAL_LINEA,
+        ])
+        self.combo_modo_costo.currentTextChanged.connect(self._on_modo_costo_cambiado)
+        fila_costo.addWidget(self.combo_modo_costo)
+
+        self.lbl_precio = QLabel(f"Costo por presentación ({CURRENCY}):")
+        self.lbl_precio.setStyleSheet(self._estilo_label())
+        fila_costo.addWidget(self.lbl_precio)
 
         self.input_precio = QLineEdit()
         self.input_precio.setFixedHeight(34)
-        self.input_precio.setFixedWidth(105)
+        self.input_precio.setFixedWidth(120)
         self.input_precio.setPlaceholderText("0.00")
         self.input_precio.setAlignment(Qt.AlignRight)
-        self.input_precio.setStyleSheet("""
-            QLineEdit {
-                background-color: #1a2333;
-                color: #ffffff;
-                font-size: 13px;
-                font-weight: bold;
-                border: 1.5px solid #334155;
-                border-radius: 6px;
-                padding: 4px 8px;
-            }
-            QLineEdit:focus {
-                border-color: #0ea5e9;
-                background-color: #1f2b3e;
-            }
-        """)
+        self.input_precio.setStyleSheet(self._estilo_input())
         self.input_precio.returnPressed.connect(self._agregar_item)
-        agregar_lay.addWidget(self.input_precio)
+        fila_costo.addWidget(self.input_precio)
 
         btn_agregar = QPushButton("+ Agregar")
         btn_agregar.setObjectName("btn_primary")
+        btn_agregar.setAutoDefault(False)
         btn_agregar.setCursor(Qt.PointingHandCursor)
         btn_agregar.setFixedHeight(34)
         btn_agregar.setStyleSheet("""
@@ -274,26 +414,98 @@ class NuevaCompraDialog(QDialog):
             }
         """)
         btn_agregar.clicked.connect(self._agregar_item)
-        agregar_lay.addWidget(btn_agregar)
+        fila_costo.addWidget(btn_agregar)
+        fila_costo.addStretch()
+        agregar_lay.addLayout(fila_costo)
+
+        # Franja informativa: stock y costo actuales + vista previa de conversión
+        self.lbl_stock_actual = QLabel("Stock actual: - · Costo promedio actual: -")
+        self.lbl_stock_actual.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        agregar_lay.addWidget(self.lbl_stock_actual)
+
+        self.lbl_vista_previa = QLabel("Vista previa: seleccione un producto e ingrese el costo.")
+        self.lbl_vista_previa.setWordWrap(True)
+        self.lbl_vista_previa.setStyleSheet("color: #f1f5f9; font-size: 12px; font-weight: 600;")
+        agregar_lay.addWidget(self.lbl_vista_previa)
+
+        self.lbl_ganancia_bruta = QLabel("Ganancia bruta estimada: -")
+        self.lbl_ganancia_bruta.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        agregar_lay.addWidget(self.lbl_ganancia_bruta)
+
+        # Sección plegable: margen sobre costo y precio sugerido
+        self.btn_margen = QToolButton()
+        self.btn_margen.setCheckable(True)
+        self.btn_margen.setChecked(False)
+        self.btn_margen.setCursor(Qt.PointingHandCursor)
+        self.btn_margen.setText("▸ Margen sobre costo y precio sugerido")
+        self.btn_margen.setStyleSheet("""
+            QToolButton {
+                color: #e2e8f0;
+                background: transparent;
+                border: none;
+                font-size: 12px;
+                font-weight: bold;
+                text-align: left;
+                padding: 4px 0;
+            }
+            QToolButton:hover { color: #38bdf8; }
+        """)
+        self.btn_margen.toggled.connect(self._toggle_margen)
+        agregar_lay.addWidget(self.btn_margen)
+
+        self.panel_margen = QFrame()
+        self.panel_margen.setStyleSheet(
+            "QFrame { background-color: #0f172a; border: 1px solid #334155; border-radius: 6px; }"
+        )
+        margen_lay = QHBoxLayout(self.panel_margen)
+        margen_lay.setContentsMargins(10, 8, 10, 8)
+        margen_lay.setSpacing(8)
+
+        lbl_margen = QLabel("Margen sobre costo (%):")
+        lbl_margen.setStyleSheet("color: #e2e8f0; font-size: 12px; font-weight: 600; border: none; background: transparent;")
+        margen_lay.addWidget(lbl_margen)
+
+        self.input_margen = QLineEdit()
+        self.input_margen.setFixedHeight(30)
+        self.input_margen.setFixedWidth(80)
+        self.input_margen.setPlaceholderText("0")
+        self.input_margen.setText("0")
+        self.input_margen.setAlignment(Qt.AlignRight)
+        self.input_margen.setStyleSheet(self._estilo_input())
+        self.input_margen.textChanged.connect(self._actualizar_precio_sugerido)
+        margen_lay.addWidget(self.input_margen)
+
+        self.lbl_precio_sugerido = QLabel(f"Precio sugerido: {CURRENCY} 0.00")
+        self.lbl_precio_sugerido.setStyleSheet("color: #34d399; font-size: 13px; font-weight: bold; border: none; background: transparent;")
+        margen_lay.addWidget(self.lbl_precio_sugerido)
+        margen_lay.addStretch()
+        self.panel_margen.setVisible(False)
+        agregar_lay.addWidget(self.panel_margen)
 
         root.addWidget(agregar_frame)
 
-        # Cargar precio inicial del primer producto
-        self._on_producto_cambiado()
+        self.input_cant.textChanged.connect(self._actualizar_vista_previa)
+        self.input_precio.textChanged.connect(self._actualizar_vista_previa)
+        self.combo_presentacion.currentIndexChanged.connect(self._on_presentacion_cambiada)
 
         # ── Tabla de detalle ──────────────────────────────────────────────────
-        self.tabla = QTableWidget(0, 6)
-        self.tabla.setHorizontalHeaderLabels(
-            ["Código", "Descripción", "Cantidad", f"P. Compra {CURRENCY}", f"Subtotal {CURRENCY}", "Acción"]
-        )
+        self.tabla = QTableWidget(0, 9)
+        self.tabla.setHorizontalHeaderLabels([
+            "Código", "Descripción", "Presentación", "Cant.",
+            "Unidades al stock", f"Costo presentación ({CURRENCY})",
+            f"Costo por unidad ({CURRENCY})", f"Subtotal ({CURRENCY})", "Acción",
+        ])
         header = self.tabla.horizontalHeader()
         header.setSectionResizeMode(QHeaderView.Interactive)
         header.setSectionResizeMode(1, QHeaderView.Stretch)
-        self.tabla.setColumnWidth(0, 110)
-        self.tabla.setColumnWidth(2, 95)
-        self.tabla.setColumnWidth(3, 115)
-        self.tabla.setColumnWidth(4, 120)
-        self.tabla.setColumnWidth(5, 110)
+        self.tabla.setColumnWidth(0, 105)
+        self.tabla.setColumnWidth(2, 125)
+        self.tabla.setColumnWidth(3, 70)
+        self.tabla.setColumnWidth(4, 115)
+        self.tabla.setColumnWidth(5, 125)
+        self.tabla.setColumnWidth(6, 120)
+        self.tabla.setColumnWidth(7, 115)
+        self.tabla.setColumnWidth(8, 110)
         header.setFixedHeight(38)
 
         self.tabla.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -302,22 +514,35 @@ class NuevaCompraDialog(QDialog):
         self.tabla.verticalHeader().setDefaultSectionSize(40)
         root.addWidget(self.tabla, 1)
 
-        # ── Total y botones ──────────────────────────────────────────────────
+        # ── Resumen, opciones y botones ──────────────────────────────────────
+        opciones = QHBoxLayout()
+        self.chk_actualizar_precio = QCheckBox("Actualizar precio de compra del producto")
+        self.chk_actualizar_precio.setChecked(False)
+        self.chk_actualizar_precio.setStyleSheet("color: #cbd5e1; font-size: 12px;")
+        opciones.addWidget(self.chk_actualizar_precio)
+        opciones.addStretch()
+        self.lbl_total_unidades = QLabel("Unidades al stock: 0")
+        self.lbl_total_unidades.setStyleSheet("color: #e2e8f0; font-size: 13px; font-weight: 600;")
+        opciones.addWidget(self.lbl_total_unidades)
+        root.addLayout(opciones)
+
         bottom = QHBoxLayout()
         bottom.setContentsMargins(4, 4, 4, 4)
 
-        self.lbl_total = QLabel(f"Total: {CURRENCY} 0.00")
+        self.lbl_total = QLabel(f"Total a pagar: {CURRENCY} 0.00")
         self.lbl_total.setStyleSheet(f"font-size: 19px; font-weight: bold; color: {PALETTE['success']};")
         bottom.addWidget(self.lbl_total)
         bottom.addStretch()
 
         btn_cancel = QPushButton("Cancelar")
+        btn_cancel.setAutoDefault(False)
         btn_cancel.setCursor(Qt.PointingHandCursor)
         btn_cancel.clicked.connect(self.reject)
         bottom.addWidget(btn_cancel)
 
         btn_guardar = QPushButton("Registrar")
         btn_guardar.setToolTip("Registrar compra")
+        btn_guardar.setAutoDefault(False)
         btn_guardar.setObjectName("btn_success")
         btn_guardar.setCursor(Qt.PointingHandCursor)
         btn_guardar.setStyleSheet("""
@@ -342,6 +567,9 @@ class NuevaCompraDialog(QDialog):
         igualar_fila(bottom, btn_cancel, btn_guardar,
                      colores=("standard", "success"), max_ancho=200)
 
+        # Cargar presentación y costo inicial del primer producto
+        self._on_producto_cambiado()
+
     @staticmethod
     def _normalizar(texto: str) -> str:
         return "".join(
@@ -349,6 +577,7 @@ class NuevaCompraDialog(QDialog):
             if unicodedata.category(c) != "Mn"
         )
 
+    # ── Búsqueda de productos ────────────────────────────────────────────────
     def _filtrar_productos(self, texto: str):
         buscar = self._normalizar(texto.strip())
         etiquetas = []
@@ -437,14 +666,354 @@ class NuevaCompraDialog(QDialog):
         # Una consulta ambigua debe resolverse eligiendo del desplegable.
         return None
 
-    def _on_producto_cambiado(self):
-        """Rellena el precio con el costo actual del producto para mayor agilidad."""
+    # ── Presentaciones y costo ───────────────────────────────────────────────
+    def _presentaciones_producto(self, prod) -> list:
+        """Presentaciones del producto; si no hay datos, devuelve 'Unidad'."""
+        lista = []
+        prod_id = getattr(prod, "id", None)
+        try:
+            lista = list(
+                self.session.query(Presentacion)
+                .filter_by(producto_id=prod_id)
+                .order_by(Presentacion.id)
+                .all()
+            )
+        except Exception:
+            lista = []
+        if not lista:
+            relacionadas = getattr(prod, "presentaciones", None)
+            if relacionadas:
+                lista = list(relacionadas)
+        if not lista:
+            lista = [SimpleNamespace(
+                id=None,
+                producto_id=prod_id,
+                nombre=UNIDAD,
+                unidades_por_presentacion=1,
+            )]
+        return lista
+
+    def _poblar_presentaciones(self, prod):
+        self._presentaciones_actuales = self._presentaciones_producto(prod)
+        self.combo_presentacion.blockSignals(True)
+        self.combo_presentacion.clear()
+        for indice, pres in enumerate(self._presentaciones_actuales):
+            factor = _factor_presentacion(pres)
+            etiqueta = getattr(pres, "nombre", UNIDAD)
+            if factor != 1:
+                etiqueta = f"{etiqueta} (x{factor})"
+            self.combo_presentacion.addItem(etiqueta, indice)
+
+        solo_unidad = (
+            len(self._presentaciones_actuales) == 1
+            and _es_presentacion_unidad(self._presentaciones_actuales[0])
+        )
+        self.lbl_presentacion.setVisible(not solo_unidad)
+        self.combo_presentacion.setVisible(not solo_unidad)
+
+        elegido = 0
+        ultima = _ULTIMA_PRESENTACION_POR_PRODUCTO.get(getattr(prod, "id", None))
+        if ultima is not None:
+            ultimo_id, ultimo_nombre = ultima
+            for indice, pres in enumerate(self._presentaciones_actuales):
+                if ultimo_id is not None and getattr(pres, "id", None) == ultimo_id:
+                    elegido = indice
+                    break
+                if str(getattr(pres, "nombre", "")).strip().casefold() == str(ultimo_nombre).strip().casefold():
+                    elegido = indice
+                    break
+        else:
+            for indice, pres in enumerate(self._presentaciones_actuales):
+                if _es_presentacion_unidad(pres):
+                    elegido = indice
+                    break
+        self.combo_presentacion.setCurrentIndex(elegido)
+        self.combo_presentacion.blockSignals(False)
+        self._on_presentacion_cambiada(rellenar_costo=True)
+
+    def _presentacion_actual(self):
+        indice = self.combo_presentacion.currentData()
+        if isinstance(indice, int) and 0 <= indice < len(self._presentaciones_actuales):
+            return self._presentaciones_actuales[indice]
+        if self._presentaciones_actuales:
+            return self._presentaciones_actuales[0]
+        return SimpleNamespace(id=None, nombre=UNIDAD, unidades_por_presentacion=1)
+
+    def _costo_actual_producto(self, prod) -> Decimal:
+        for atributo in ("costo_promedio_bs", "precio_compra_bs"):
+            try:
+                valor = getattr(prod, atributo, None)
+            except Exception:
+                valor = None
+            if valor is not None:
+                return _a_decimal(valor)
+        return Decimal("0.00")
+
+    def _stock_actual_producto(self, prod) -> Decimal:
+        return _a_decimal(getattr(prod, "stock_actual", 0))
+
+    def _precio_venta_producto(self, prod) -> Decimal:
+        return _a_decimal(getattr(prod, "precio_venta_bs", 0))
+
+    def _parse_decimal_positivo(self, texto: str) -> Decimal | None:
+        limpio = (texto or "").strip().replace(",", ".")
+        if not limpio:
+            return None
+        try:
+            valor = Decimal(limpio)
+        except Exception:
+            return None
+        if not valor.is_finite() or valor <= 0:
+            return None
+        return valor
+
+    def _rellenar_costo_desde_producto(self, prod):
+        if prod is None:
+            return
+        pres = self._presentacion_actual()
+        factor = _factor_presentacion(pres)
+        costo_unidad = self._costo_actual_producto(prod)
+        cant = self._parse_decimal_positivo(self.input_cant.text()) or Decimal("1")
+        modo = self.combo_modo_costo.currentText()
+        if modo == self.MODO_POR_UNIDAD:
+            valor = costo_unidad
+        elif modo == self.MODO_TOTAL_LINEA:
+            valor = costo_unidad * Decimal(factor) * cant
+        else:
+            valor = costo_unidad * Decimal(factor)
+        valor = valor.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        self.input_precio.blockSignals(True)
+        self.input_precio.setText(f"{valor:.2f}")
+        self.input_precio.blockSignals(False)
+        self._actualizar_vista_previa()
+
+    def _on_producto_cambiado(self, *_):
+        """Actualiza presentaciones, costo inicial y vista previa del producto."""
         indice = self.combo_prod.currentIndex()
         if indice < 0 or self.combo_prod.currentText() != self.combo_prod.itemText(indice):
+            self._actualizar_vista_previa()
             return
         prod = self._resolver_producto()
-        if prod and prod.precio_compra_bs is not None:
-            self.input_precio.setText(f"{prod.precio_compra_bs:.2f}")
+        if not prod:
+            self._actualizar_vista_previa()
+            return
+        self._poblar_presentaciones(prod)
+        self._rellenar_costo_desde_producto(prod)
+        self._actualizar_vista_previa()
+
+    def _on_presentacion_cambiada(self, *_args, rellenar_costo: bool = True):
+        pres = self._presentacion_actual()
+        if _es_presentacion_unidad(pres):
+            self.lbl_empaque.setVisible(False)
+            self.lbl_empaque.setText("")
+        else:
+            self.lbl_empaque.setVisible(True)
+            self.lbl_empaque.setText(
+                f"Empaque: {_factor_presentacion(pres)} unidades (solo lectura)"
+            )
+        if rellenar_costo:
+            prod = self._resolver_producto()
+            if prod:
+                self._rellenar_costo_desde_producto(prod)
+        self._actualizar_vista_previa()
+
+    def _toggle_margen(self, visible: bool):
+        self.panel_margen.setVisible(bool(visible))
+        flecha = "▾" if visible else "▸"
+        self.btn_margen.setText(f"{flecha} Margen sobre costo y precio sugerido")
+        if visible:
+            self._actualizar_precio_sugerido()
+
+    def _on_modo_costo_cambiado(self, nuevo_modo: str):
+        anterior = self._modo_costo_anterior
+        self._modo_costo_anterior = nuevo_modo
+        if nuevo_modo == self.MODO_POR_UNIDAD:
+            self.lbl_precio.setText(f"Costo por unidad ({CURRENCY}):")
+        elif nuevo_modo == self.MODO_TOTAL_LINEA:
+            self.lbl_precio.setText(f"Total de la línea ({CURRENCY}):")
+        else:
+            self.lbl_precio.setText(f"Costo por presentación ({CURRENCY}):")
+
+        # Convertir el valor escrito al modo nuevo para no cambiar el total.
+        valor = self._parse_decimal_positivo(self.input_precio.text())
+        cant = self._parse_decimal_positivo(self.input_cant.text()) or Decimal("1")
+        factor = Decimal(_factor_presentacion(self._presentacion_actual()))
+        convertido = None
+        if valor is not None:
+            if anterior == self.MODO_POR_UNIDAD:
+                total = cant * factor * valor
+            elif anterior == self.MODO_TOTAL_LINEA:
+                total = valor
+            else:
+                total = cant * valor
+            if nuevo_modo == self.MODO_POR_UNIDAD and cant * factor > 0:
+                convertido = total / (cant * factor)
+            elif nuevo_modo == self.MODO_TOTAL_LINEA:
+                convertido = total
+            elif nuevo_modo == self.MODO_POR_PRESENTACION and cant > 0:
+                convertido = total / cant
+        if convertido is not None and convertido > 0:
+            convertido = convertido.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            self.input_precio.blockSignals(True)
+            self.input_precio.setText(f"{convertido:.2f}")
+            self.input_precio.blockSignals(False)
+        else:
+            prod = self._resolver_producto()
+            if prod:
+                self._rellenar_costo_desde_producto(prod)
+        self._actualizar_vista_previa()
+
+    def _calcular_linea_actual(self):
+        """Calcula precio por presentación, subtotal, unidades y costo por unidad."""
+        prod = self._resolver_producto()
+        if not prod:
+            return None
+        pres = self._presentacion_actual()
+        factor = _factor_presentacion(pres)
+        cant = self._parse_decimal_positivo(self.input_cant.text())
+        valor = self._parse_decimal_positivo(self.input_precio.text())
+        if cant is None or valor is None:
+            return None
+
+        modo = self.combo_modo_costo.currentText()
+        if modo == self.MODO_POR_UNIDAD:
+            precio_presentacion = valor * Decimal(factor)
+            total = (cant * Decimal(factor) * valor).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        elif modo == self.MODO_TOTAL_LINEA:
+            total = valor.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+            if total <= 0:
+                return None
+            precio_presentacion = (total / cant).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        else:
+            precio_presentacion = valor
+            total = (cant * valor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+        if total <= 0 or precio_presentacion <= 0:
+            return None
+
+        unidades = cant * Decimal(factor)
+        costo_unidad = (total / unidades).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
+        return {
+            "producto": prod,
+            "presentacion": pres,
+            "factor": factor,
+            "cantidad": cant,
+            "modo": modo,
+            "valor_ingresado": valor,
+            "precio_unitario_bs": precio_presentacion,
+            "total_linea_bs": total,
+            "unidades_stock": unidades,
+            "costo_por_unidad": costo_unidad,
+        }
+
+    def _calcular_costo_promedio_nuevo(
+        self, prod, total_linea: Decimal, unidades: Decimal
+    ) -> Decimal:
+        if unidades <= 0:
+            return self._costo_actual_producto(prod).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
+        stock_previo = self._stock_actual_producto(prod)
+        costo_actual = self._costo_actual_producto(prod)
+        if stock_previo <= 0:
+            nuevo = total_linea / unidades
+        else:
+            nuevo = (
+                stock_previo * costo_actual + total_linea
+            ) / (stock_previo + unidades)
+        return nuevo.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+
+    def _actualizar_vista_previa(self, *_args):
+        if not hasattr(self, "lbl_vista_previa"):
+            return
+        datos = self._calcular_linea_actual()
+        if not datos:
+            prod = self._resolver_producto()
+            if prod:
+                stock = self._stock_actual_producto(prod)
+                costo = self._costo_actual_producto(prod)
+                unidad = getattr(prod, "unidad_medida", "UN") or "UN"
+                self.lbl_stock_actual.setText(
+                    f"Stock actual: {_formatear_cantidad(stock)} {unidad} · "
+                    f"Costo promedio actual: {CURRENCY} {_formatear_bs(costo)}"
+                )
+            self.lbl_vista_previa.setText(
+                "Vista previa: seleccione un producto e ingrese una cantidad y costo válidos."
+            )
+            self.lbl_ganancia_bruta.setText("Ganancia bruta estimada: -")
+            self._costo_promedio_nuevo_vista = None
+            self._actualizar_precio_sugerido()
+            return
+
+        prod = datos["producto"]
+        pres = datos["presentacion"]
+        factor = datos["factor"]
+        cant = datos["cantidad"]
+        unidades = datos["unidades_stock"]
+        total = datos["total_linea_bs"]
+        precio_presentacion = datos["precio_unitario_bs"]
+        costo_unidad = datos["costo_por_unidad"]
+        stock_previo = self._stock_actual_producto(prod)
+        costo_actual = self._costo_actual_producto(prod)
+        unidad = getattr(prod, "unidad_medida", "UN") or "UN"
+        costo_nuevo = self._calcular_costo_promedio_nuevo(prod, total, unidades)
+        self._costo_promedio_nuevo_vista = costo_nuevo
+        stock_nuevo = stock_previo + unidades
+        precio_venta = self._precio_venta_producto(prod)
+        ganancia_bruta = (precio_venta - costo_nuevo) * stock_nuevo
+
+        self.lbl_stock_actual.setText(
+            f"Stock actual: {_formatear_cantidad(stock_previo)} {unidad} · "
+            f"Costo promedio actual: {CURRENCY} {_formatear_bs(costo_actual)} → "
+            f"costo promedio nuevo: {CURRENCY} {_formatear_bs(costo_nuevo)}"
+        )
+        self.lbl_vista_previa.setText(
+            f"Vista previa: {getattr(pres, 'nombre', UNIDAD)} × {_formatear_cantidad(cant)} = "
+            f"{_formatear_cantidad(unidades)} unidades · "
+            f"Costo por presentación: {CURRENCY} {_formatear_bs(precio_presentacion)} · "
+            f"Costo por unidad: {CURRENCY} {_formatear_bs(costo_unidad)} · "
+            f"Subtotal: {CURRENCY} {_formatear_bs(total)}"
+        )
+        self.lbl_ganancia_bruta.setText(
+            f"Ganancia bruta estimada (base: costo promedio nuevo, stock resultante "
+            f"{_formatear_cantidad(stock_nuevo)} {unidad}): "
+            f"{CURRENCY} {_formatear_bs(ganancia_bruta)}"
+        )
+        self._actualizar_precio_sugerido()
+
+    def _actualizar_precio_sugerido(self, *_args):
+        if not hasattr(self, "lbl_precio_sugerido"):
+            return
+        margen = _a_decimal(self.input_margen.text().strip().replace(",", "."), "0")
+        if not margen.is_finite() or margen < 0:
+            margen = Decimal("0")
+        if self._costo_promedio_nuevo_vista is None:
+            sugerido = Decimal("0.00")
+        else:
+            sugerido = calcular_precio_sugerido(
+                self._costo_promedio_nuevo_vista, margen
+            )
+        paso = _formatear_bs(REDONDEO_PRECIO_SUGERIDO)
+        self.lbl_precio_sugerido.setText(
+            f"Precio sugerido: {CURRENCY} {_formatear_bs(sugerido)} "
+            f"(margen sobre costo {margen.quantize(Decimal('0.01'))}% · "
+            f"redondeo hacia arriba a {paso})"
+        )
+
+    # ── Agregar / quitar líneas ──────────────────────────────────────────────
+    def _registrar_ultima_presentacion(self, prod, pres):
+        prod_id = getattr(prod, "id", None)
+        if prod_id is None:
+            return
+        _ULTIMA_PRESENTACION_POR_PRODUCTO[prod_id] = (
+            getattr(pres, "id", None),
+            str(getattr(pres, "nombre", UNIDAD)),
+        )
 
     def _agregar_item(self):
         prod = self._resolver_producto()
@@ -457,41 +1026,78 @@ class NuevaCompraDialog(QDialog):
             self.combo_prod.setFocus()
             return
 
-        cant_txt = self.input_cant.text().strip().replace(",", ".")
-        precio_txt = self.input_precio.text().strip().replace(",", ".")
-
-        try:
-            cant = Decimal(cant_txt) if cant_txt else Decimal("1")
-            if cant <= 0:
-                raise ValueError()
-        except Exception:
-            QMessageBox.warning(self, "Cantidad Inválida", "Ingrese una cantidad numérica válida mayor a 0 (ej. 1, 10, 2.5).")
+        cant = self._parse_decimal_positivo(self.input_cant.text())
+        if cant is None:
+            QMessageBox.warning(
+                self, "Cantidad Inválida",
+                "Ingrese una cantidad numérica válida mayor a 0 (ej. 1, 10, 2.5).",
+            )
             self.input_cant.setFocus()
             self.input_cant.selectAll()
             return
 
-        try:
-            precio = Decimal(precio_txt) if precio_txt else Decimal("0")
-            if precio <= 0:
-                raise ValueError()
-        except Exception:
-            QMessageBox.warning(self, "Precio Inválido", f"Ingrese un precio de compra válido mayor a 0 (ej. 15.00, 20.50).")
+        valor = self._parse_decimal_positivo(self.input_precio.text())
+        if valor is None:
+            QMessageBox.warning(
+                self, "Precio Inválido",
+                f"Ingrese un costo válido mayor a 0 (ej. 15.00, 20.50).",
+            )
             self.input_precio.setFocus()
             self.input_precio.selectAll()
             return
 
-        # Actualizar si ya existe en la lista de compra actual
+        datos = self._calcular_linea_actual()
+        if not datos:
+            QMessageBox.warning(
+                self, "Precio Inválido",
+                "El costo ingresado no produce un total de línea válido mayor a 0.",
+            )
+            self.input_precio.setFocus()
+            self.input_precio.selectAll()
+            return
+
+        pres = datos["presentacion"]
+        presentacion_id = getattr(pres, "id", None)
+        presentacion_nombre = str(getattr(pres, "nombre", UNIDAD))
+        factor = datos["factor"]
+        precio_presentacion = datos["precio_unitario_bs"]
+        total = datos["total_linea_bs"]
+        modo = self.combo_modo_costo.currentText()
+
         for item in self._items:
-            if item["producto"].id == prod.id:
-                item["cantidad"] += cant
-                item["precio_unitario_bs"] = precio  # Toma el precio más reciente
+            mismo_producto = getattr(item.get("producto"), "id", None) == getattr(prod, "id", None)
+            misma_presentacion = (
+                item.get("presentacion_id") == presentacion_id
+                and str(item.get("presentacion_nombre") or UNIDAD).strip().casefold()
+                == presentacion_nombre.strip().casefold()
+                and int(item.get("unidades_por_presentacion") or 1) == factor
+            )
+            mismo_precio = _a_decimal(item.get("precio_unitario_bs")) == precio_presentacion
+            if mismo_producto and misma_presentacion and mismo_precio:
+                item["cantidad"] = _a_decimal(item.get("cantidad")) + cant
+                total_previo = _datos_item_compra(item)["total_linea_bs"]
+                item["total_linea_bs"] = (total_previo + total).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                item["modo_costo"] = modo
+                self._registrar_ultima_presentacion(prod, pres)
                 self._refrescar_tabla()
                 self.input_cant.setText("1")
                 self.input_cant.setFocus()
                 self.input_cant.selectAll()
                 return
 
-        self._items.append({"producto": prod, "cantidad": cant, "precio_unitario_bs": precio})
+        self._items.append({
+            "producto": prod,
+            "presentacion_id": presentacion_id,
+            "presentacion_nombre": presentacion_nombre,
+            "unidades_por_presentacion": factor,
+            "cantidad": cant,
+            "modo_costo": modo,
+            "precio_unitario_bs": precio_presentacion,
+            "total_linea_bs": total,
+        })
+        self._registrar_ultima_presentacion(prod, pres)
         self._refrescar_tabla()
 
         # Preparar para siguiente entrada
@@ -507,6 +1113,7 @@ class NuevaCompraDialog(QDialog):
     def _refrescar_tabla(self):
         self.tabla.setRowCount(len(self._items))
         total = Decimal("0.00")
+        total_unidades = Decimal("0")
         icono_quitar = QPixmap(10, 10)
         icono_quitar.fill(Qt.transparent)
         pintor = QPainter(icono_quitar)
@@ -515,36 +1122,55 @@ class NuevaCompraDialog(QDialog):
         pintor.drawLine(8, 2, 2, 8)
         pintor.end()
         for i, item in enumerate(self._items):
-            p = item["producto"]
-            c = item["cantidad"]
-            pr = item["precio_unitario_bs"]
-            sub = c * pr
+            datos = _datos_item_compra(item)
+            p = datos["producto"]
+            cant = datos["cantidad"]
+            factor = datos["unidades_por_presentacion"]
+            unidades = datos["unidades_stock"]
+            precio_pres = datos["precio_unitario_bs"]
+            costo_unidad = datos["costo_por_unidad"]
+            sub = datos["total_linea_bs"]
             total += sub
+            total_unidades += unidades
 
-            cant_str = str(int(c)) if c == int(c) else f"{c:.3f}".rstrip('0').rstrip('.')
+            cant_str = _formatear_cantidad(cant)
+            unidades_str = _formatear_cantidad(unidades)
 
-            it_cod = QTableWidgetItem(p.codigo_barras)
+            it_cod = QTableWidgetItem(getattr(p, "codigo_barras", ""))
             it_cod.setTextAlignment(Qt.AlignCenter)
             self.tabla.setItem(i, 0, it_cod)
 
-            it_desc = QTableWidgetItem(p.descripcion)
+            it_desc = QTableWidgetItem(getattr(p, "descripcion", ""))
             self.tabla.setItem(i, 1, it_desc)
+
+            it_pres = QTableWidgetItem(datos["presentacion_nombre"])
+            it_pres.setTextAlignment(Qt.AlignCenter)
+            self.tabla.setItem(i, 2, it_pres)
 
             it_cant = QTableWidgetItem(cant_str)
             it_cant.setTextAlignment(Qt.AlignCenter)
-            self.tabla.setItem(i, 2, it_cant)
+            self.tabla.setItem(i, 3, it_cant)
 
-            it_pr = QTableWidgetItem(f"{pr:.2f}")
+            it_unid = QTableWidgetItem(unidades_str)
+            it_unid.setTextAlignment(Qt.AlignCenter)
+            self.tabla.setItem(i, 4, it_unid)
+
+            it_pr = QTableWidgetItem(f"{precio_pres:.2f}")
             it_pr.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.tabla.setItem(i, 3, it_pr)
+            self.tabla.setItem(i, 5, it_pr)
+
+            it_cu = QTableWidgetItem(f"{costo_unidad:.2f}")
+            it_cu.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tabla.setItem(i, 6, it_cu)
 
             it_sub = QTableWidgetItem(f"{sub:.2f}")
             it_sub.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            self.tabla.setItem(i, 4, it_sub)
+            self.tabla.setItem(i, 7, it_sub)
 
             # Botón de eliminar
             btn_quitar = QPushButton("Quitar")
             btn_quitar.setToolTip("Quitar producto de la lista")
+            btn_quitar.setAutoDefault(False)
             btn_quitar.setCursor(Qt.PointingHandCursor)
             btn_quitar.setIcon(QIcon(icono_quitar))
             btn_quitar.setIconSize(QSize(10, 10))
@@ -579,13 +1205,16 @@ class NuevaCompraDialog(QDialog):
             c_lay = QHBoxLayout(c_widget)
             c_lay.setContentsMargins(6, 4, 6, 4)
             c_lay.addWidget(btn_quitar, 1, Qt.AlignVCenter)
-            self.tabla.setCellWidget(i, 5, c_widget)
+            self.tabla.setCellWidget(i, self.COL_ACCION, c_widget)
 
         # La geometría de cada celda se fija después de instalar los widgets.
-        self.tabla.setColumnWidth(5, 110)
+        self.tabla.setColumnWidth(self.COL_ACCION, 110)
         for i in range(self.tabla.rowCount()):
             self.tabla.setRowHeight(i, 40)
-        self.lbl_total.setText(f"Total: {CURRENCY} {total:.2f}")
+        self.lbl_total.setText(f"Total a pagar: {CURRENCY} {_formatear_bs(total)}")
+        self.lbl_total_unidades.setText(
+            f"Unidades al stock: {_formatear_cantidad(total_unidades)}"
+        )
         normalizar_botones(self.tabla)
 
     def _guardar(self):
@@ -623,11 +1252,14 @@ class NuevaCompraDialog(QDialog):
             # Refrescar productos en la sesión activa
             items_frescos = []
             for item in self._items:
-                prod = self.session.get(Producto, item["producto"].id)
+                datos = _datos_item_compra(item)
+                prod = self.session.get(Producto, datos["producto"].id)
                 items_frescos.append({
                     "producto": prod,
-                    "cantidad": item["cantidad"],
-                    "precio_unitario_bs": item["precio_unitario_bs"],
+                    "presentacion": datos["presentacion_id"],
+                    "cantidad": datos["cantidad"],
+                    "precio_unitario_bs": datos["precio_unitario_bs"],
+                    "total_linea_bs": datos["total_linea_bs"],
                 })
 
             registrar_compra(
@@ -637,13 +1269,14 @@ class NuevaCompraDialog(QDialog):
                 numero_factura=num_factura,
                 items=items_frescos,
                 observacion=self.input_obs.text().strip() or None,
+                actualizar_precio_compra=self.chk_actualizar_precio.isChecked(),
             )
             self.session.commit()
             QMessageBox.information(
                 self,
                 "Compra Registrada",
                 f"La compra con factura N° {num_factura} fue registrada exitosamente.\n"
-                f"Se actualizó el stock y los precios de compra de los productos."
+                f"Se actualizó el stock y el costo promedio ponderado de los productos."
             )
             self.accept()
         except ValueError as e:
@@ -657,6 +1290,8 @@ class NuevaCompraDialog(QDialog):
         if self._propia_sesion:
             self.session.close()
         super().closeEvent(event)
+
+
 
 
 def _crear_kpi_card(titulo: str, valor_init: str, color_hex: str, subtexto: str = "") -> tuple[QFrame, QLabel, QLabel]:
@@ -697,7 +1332,7 @@ class DetalleCompraDialog(QDialog):
         super().__init__(parent)
         self.compra = compra
         self.setWindowTitle(f"Detalle de Compra – Factura #{compra.numero_factura}")
-        self.setMinimumSize(720, 520)
+        self.setMinimumSize(900, 540)
         self._build_ui()
         normalizar_botones(self)
 
@@ -762,9 +1397,20 @@ class DetalleCompraDialog(QDialog):
         lay.addWidget(lbl_art)
 
         # Tabla de artículos
-        tabla = QTableWidget(len(c.detalles), 5)
-        tabla.setHorizontalHeaderLabels(["Código", "Descripción", "Cantidad", f"P. Unit. {CURRENCY}", f"Subtotal {CURRENCY}"])
+        tabla = QTableWidget(len(c.detalles), 8)
+        tabla.setHorizontalHeaderLabels([
+            "Código", "Descripción", "Presentación", "Cant.",
+            "Unidades al stock", f"P. Presentación {CURRENCY}",
+            f"Costo por unidad {CURRENCY}", f"Subtotal {CURRENCY}",
+        ])
         tabla.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        tabla.setColumnWidth(0, 105)
+        tabla.setColumnWidth(2, 110)
+        tabla.setColumnWidth(3, 60)
+        tabla.setColumnWidth(4, 105)
+        tabla.setColumnWidth(5, 120)
+        tabla.setColumnWidth(6, 115)
+        tabla.setColumnWidth(7, 110)
         tabla.setEditTriggers(QAbstractItemView.NoEditTriggers)
         tabla.verticalHeader().setVisible(False)
         tabla.setAlternatingRowColors(True)
@@ -772,7 +1418,17 @@ class DetalleCompraDialog(QDialog):
         for i, d in enumerate(c.detalles):
             cod = d.producto.codigo_barras if d.producto else ""
             desc = d.producto.descripcion if d.producto else ""
-            cant_str = str(int(d.cantidad)) if d.cantidad == int(d.cantidad) else f"{d.cantidad:.3f}".rstrip('0').rstrip('.')
+            datos = _datos_item_compra({
+                "producto": d.producto,
+                "presentacion_id": getattr(d, "presentacion_id", None),
+                "presentacion_nombre": getattr(d, "presentacion_nombre", None) or UNIDAD,
+                "unidades_por_presentacion": getattr(d, "unidades_por_presentacion", 1),
+                "cantidad": d.cantidad,
+                "precio_unitario_bs": d.precio_unitario_bs,
+                "total_linea_bs": d.total_linea_bs,
+            })
+            cant_str = _formatear_cantidad(datos["cantidad"])
+            unidades_str = _formatear_cantidad(datos["unidades_stock"])
 
             it_cod = QTableWidgetItem(cod)
             it_cod.setTextAlignment(Qt.AlignCenter)
@@ -780,17 +1436,29 @@ class DetalleCompraDialog(QDialog):
 
             tabla.setItem(i, 1, QTableWidgetItem(desc))
 
+            it_pres = QTableWidgetItem(datos["presentacion_nombre"])
+            it_pres.setTextAlignment(Qt.AlignCenter)
+            tabla.setItem(i, 2, it_pres)
+
             it_cant = QTableWidgetItem(cant_str)
             it_cant.setTextAlignment(Qt.AlignCenter)
-            tabla.setItem(i, 2, it_cant)
+            tabla.setItem(i, 3, it_cant)
 
-            it_pr = QTableWidgetItem(f"{d.precio_unitario_bs:.2f}")
+            it_unid = QTableWidgetItem(unidades_str)
+            it_unid.setTextAlignment(Qt.AlignCenter)
+            tabla.setItem(i, 4, it_unid)
+
+            it_pr = QTableWidgetItem(f"{datos['precio_unitario_bs']:.2f}")
             it_pr.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            tabla.setItem(i, 3, it_pr)
+            tabla.setItem(i, 5, it_pr)
 
-            it_sub = QTableWidgetItem(f"{d.subtotal_bs:.2f}")
+            it_cu = QTableWidgetItem(f"{datos['costo_por_unidad']:.2f}")
+            it_cu.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            tabla.setItem(i, 6, it_cu)
+
+            it_sub = QTableWidgetItem(f"{datos['total_linea_bs']:.2f}")
             it_sub.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            tabla.setItem(i, 4, it_sub)
+            tabla.setItem(i, 7, it_sub)
 
         lay.addWidget(tabla, 1)
 
@@ -1268,13 +1936,17 @@ class ComprasWidget(QWidget):
 
         total_num = self.session.query(
             func.coalesce(
-                func.sum(DetalleCompra._cantidad_m * DetalleCompra._precio_unitario_c),
+                func.sum(func.coalesce(
+                    DetalleCompra._total_linea_c * 1000,
+                    DetalleCompra._cantidad_m * DetalleCompra._precio_unitario_c,
+                    0,
+                )),
                 0,
             )
         ).select_from(DetalleCompra).join(
             base, base.c.id == DetalleCompra.compra_id
         ).filter(base.c.estado == Compra.ESTADO_COMPLETADA).scalar()
-        # Enteros (milésimas × centavos) divididos una sola vez a Bolivianos.
+        # Enteros (centavos × 1000) divididos una sola vez a Bolivianos.
         total_monto = Decimal(int(total_num or 0)) / Decimal(100000)
 
         self._total_registros = total

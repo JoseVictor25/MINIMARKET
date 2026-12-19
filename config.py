@@ -6,6 +6,7 @@ tanto en desarrollo como en el paquete generado por PyInstaller.
 Permite personalizar la identidad de marca (White-Label) para cada cliente.
 """
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 
@@ -90,6 +91,11 @@ def get_brand_text_color(hex_color: str = BRAND_COLOR, override: str = BRAND_TEX
 # ── Rendimiento de listados (Fase 2, punto 8) ─────────────────────────────────
 # Filas por página en los listados; valor fijo, no configurable por el usuario.
 PAGE_SIZE = 200
+
+# ── Compras: margen y precio sugerido (Fase 3, corrida 3A) ──────────────────
+# El margen es sobre el costo: Precio sugerido = costo × (1 + margen).
+# El precio sugerido se redondea hacia arriba al múltiplo indicado (0.50 Bs).
+REDONDEO_PRECIO_SUGERIDO = Decimal("0.50")
 
 # ── Seguridad ────────────────────────────────────────────────────────────────
 # Contraseña por defecto del primer usuario admin (cambiar tras primer inicio)
