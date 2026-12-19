@@ -51,6 +51,128 @@ from services.inventario_reportes_service import (
 )
 from config import CURRENCY
 from ui.styles import PALETTE, normalizar_botones, configurar_boton, igualar_fila
+from ui.trabajo_async import ControladorTrabajo
+
+
+def _productos_inventario_sql(session) -> list[Producto]:
+    """Productos activos con su categoría precargada para exportar el inventario."""
+    return (
+        session.query(Producto)
+        .options(joinedload(Producto.categoria))
+        .filter_by(activo=True)
+        .order_by(Producto.descripcion)
+        .all()
+    )
+
+
+def _ajustes_recientes_sql(session, limite: int = 250) -> list[AjusteInventario]:
+    """Últimos ajustes con producto y usuario precargados para exportar."""
+    return (
+        session.query(AjusteInventario)
+        .options(
+            joinedload(AjusteInventario.producto),
+            joinedload(AjusteInventario.usuario),
+        )
+        .order_by(AjusteInventario.fecha.desc())
+        .limit(limite)
+        .all()
+    )
+
+
+def _calcular_ranking_ganancias_sql(session):
+    """Calcula totales y ranking de ganancias con agregación SQL.
+
+    Devuelve ``(cant_ventas, ranking, total_ingresos, total_costo,
+    ganancia_neta, margen_real)``. No depende de objetos ORM de la interfaz,
+    por lo que puede ejecutarse en una sesión propia del hilo de trabajo.
+    """
+    cant_ventas = (
+        session.query(func.count(Venta.id))
+        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+        .scalar()
+    ) or 0
+
+    filas = (
+        session.query(
+            DetalleVenta.producto_id.label("producto_id"),
+            Producto.codigo_barras.label("codigo"),
+            Producto.descripcion.label("descripcion"),
+            func.sum(DetalleVenta._cantidad_m).label("cant_m"),
+            func.sum(
+                DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c
+            ).label("ingreso_x"),
+            func.sum(
+                DetalleVenta._cantidad_m * Producto._precio_compra_c
+            ).label("costo_x"),
+        )
+        .join(Venta, Venta.id == DetalleVenta.venta_id)
+        .outerjoin(Producto, Producto.id == DetalleVenta.producto_id)
+        .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
+        .group_by(
+            DetalleVenta.producto_id,
+            Producto.codigo_barras,
+            Producto.descripcion,
+        )
+        .all()
+    )
+
+    total_ingresos = Decimal("0.00")
+    total_costo_vendido = Decimal("0.00")
+    ranking = []
+
+    for f in filas:
+        # cantidad_m está en milésimas y los precios en centavos:
+        # cantidad_m * precio_c / 100000 = monto en Bs.
+        cant = Decimal(int(f.cant_m or 0)) / 1000
+        ingresos = Decimal(int(f.ingreso_x or 0)) / 100000
+        costo = Decimal(int(f.costo_x or 0)) / 100000
+        ganancia = ingresos - costo
+
+        total_ingresos += ingresos
+        total_costo_vendido += costo
+
+        ranking.append({
+            "producto_id": f.producto_id,
+            "codigo": f.codigo or "-",
+            "descripcion": f.descripcion or f"Prod #{f.producto_id}",
+            "cantidad": cant,
+            "ingresos": ingresos,
+            "costo": costo,
+            "ganancia": ganancia,
+        })
+
+    ganancia_real_neta = total_ingresos - total_costo_vendido
+    margen_real = (
+        (ganancia_real_neta / total_ingresos * 100)
+        if total_ingresos > 0 else Decimal("0.0")
+    )
+    ranking.sort(key=lambda x: x["ganancia"], reverse=True)
+    return (
+        int(cant_ventas), ranking, total_ingresos, total_costo_vendido,
+        ganancia_real_neta, margen_real,
+    )
+
+
+def _productos_bajo_stock_exportar_sql(session) -> list[Producto]:
+    """Productos activos con stock actual <= mínimo ordenados por criticidad."""
+    productos = (
+        session.query(Producto)
+        .options(joinedload(Producto.categoria))
+        .filter(
+            Producto.activo == True,  # noqa: E712
+            Producto._stock_actual_m <= Producto._stock_minimo_m,
+        )
+        .order_by(Producto.descripcion)
+        .all()
+    )
+    productos.sort(
+        key=lambda p: (
+            p.stock_actual > 0,
+            p.stock_actual - p.stock_minimo,
+            p.descripcion.lower(),
+        )
+    )
+    return productos
 
 
 class AjusteDialog(QDialog):
@@ -228,6 +350,8 @@ class InventarioWidget(QWidget):
         super().__init__(parent)
         self.usuario = usuario
         self.session = SessionLocal()
+        self._session_factory = SessionLocal
+        self._trabajo = ControladorTrabajo(self)
         self._productos_cache: list[Producto] = []
         self._ranking_ganancias: list[dict] = []
         self._ajustes_cache: list[AjusteInventario] = []
@@ -793,13 +917,7 @@ class InventarioWidget(QWidget):
     def _cargar_datos_principales(self):
         # Obtener todos los productos activos. Se precarga la categoría para
         # evitar una consulta por producto al pintar la tabla (N+1).
-        self._productos_cache = (
-            self.session.query(Producto)
-            .options(joinedload(Producto.categoria))
-            .filter_by(activo=True)
-            .order_by(Producto.descripcion)
-            .all()
-        )
+        self._productos_cache = _productos_inventario_sql(self.session)
 
         total_costo = Decimal("0.00")
         total_venta = Decimal("0.00")
@@ -1133,63 +1251,11 @@ class InventarioWidget(QWidget):
         las ventas y sus detalles, lo que mantiene el módulo ágil incluso en
         equipos con 4 GB de RAM y años de historial.
         """
-        cant_ventas = (
-            self.session.query(func.count(Venta.id))
-            .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
-            .scalar()
-        ) or 0
-
-        filas = (
-            self.session.query(
-                DetalleVenta.producto_id.label("producto_id"),
-                Producto.codigo_barras.label("codigo"),
-                Producto.descripcion.label("descripcion"),
-                func.sum(DetalleVenta._cantidad_m).label("cant_m"),
-                func.sum(
-                    DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c
-                ).label("ingreso_x"),
-                func.sum(
-                    DetalleVenta._cantidad_m * Producto._precio_compra_c
-                ).label("costo_x"),
-            )
-            .join(Venta, Venta.id == DetalleVenta.venta_id)
-            .outerjoin(Producto, Producto.id == DetalleVenta.producto_id)
-            .filter(Venta.estado == Venta.ESTADO_COMPLETADA)
-            .group_by(
-                DetalleVenta.producto_id,
-                Producto.codigo_barras,
-                Producto.descripcion,
-            )
-            .all()
-        )
-
-        total_ingresos = Decimal("0.00")
-        total_costo_vendido = Decimal("0.00")
-        ranking = []
-
-        for f in filas:
-            # cantidad_m está en milésimas y los precios en centavos:
-            # cantidad_m * precio_c / 100000 = monto en Bs.
-            cant = Decimal(int(f.cant_m or 0)) / 1000
-            ingresos = Decimal(int(f.ingreso_x or 0)) / 100000
-            costo = Decimal(int(f.costo_x or 0)) / 100000
-            ganancia = ingresos - costo
-
-            total_ingresos += ingresos
-            total_costo_vendido += costo
-
-            ranking.append({
-                "producto_id": f.producto_id,
-                "codigo": f.codigo or "-",
-                "descripcion": f.descripcion or f"Prod #{f.producto_id}",
-                "cantidad": cant,
-                "ingresos": ingresos,
-                "costo": costo,
-                "ganancia": ganancia,
-            })
-
-        ganancia_real_neta = total_ingresos - total_costo_vendido
-        margen_real = (ganancia_real_neta / total_ingresos * 100) if total_ingresos > 0 else Decimal("0.0")
+        (
+            cant_ventas, ranking,
+            total_ingresos, total_costo_vendido,
+            ganancia_real_neta, margen_real,
+        ) = _calcular_ranking_ganancias_sql(self.session)
 
         # Actualizar tarjeta KPI principal
         self.kpi_ventas_real.lbl_val.setText(f"+{CURRENCY} {ganancia_real_neta:,.2f}")
@@ -1201,8 +1267,6 @@ class InventarioWidget(QWidget):
         self.card_v_ganancia.lbl_val.setText(f"+{CURRENCY} {ganancia_real_neta:,.2f}")
         self.card_v_margen.lbl_val.setText(f"{margen_real:.1f}%")
 
-        # Ordenar productos por ganancia real descendente
-        ranking.sort(key=lambda x: x["ganancia"], reverse=True)
         self._ranking_ganancias = list(ranking)
 
         self.tabla_ventas_prod.setRowCount(len(ranking))
@@ -1255,9 +1319,7 @@ class InventarioWidget(QWidget):
 
     def _cargar_historial_ajustes(self):
         """Carga los últimos 250 ajustes de inventario registrados."""
-        ajustes = self.session.query(AjusteInventario).order_by(
-            AjusteInventario.fecha.desc()
-        ).limit(250).all()
+        ajustes = _ajustes_recientes_sql(self.session)
         self._ajustes_cache = list(ajustes)
 
         self.tabla_ajustes.setRowCount(len(ajustes))
@@ -1318,35 +1380,27 @@ class InventarioWidget(QWidget):
         return productos
 
     def _exportar_reporte(self, formato: str) -> None:
-        """Exporta el reporte elegido en el combo (PDF o Excel)."""
+        """Exporta el reporte elegido en el combo (PDF o Excel) fuera de la UI."""
+        if self._trabajo.activo:
+            return
         tipo = self.combo_reporte.currentData()
         if tipo == "stock_bajo":
             self._exportar_bajo_stock(formato)
             return
 
         if tipo == "inventario":
-            datos = list(self._productos_cache)
             titulo = "Inventario completo"
             prefijo = "inventario"
             funcion = exportar_inventario_pdf if formato == "pdf" else exportar_inventario_excel
         elif tipo == "ganancias":
-            datos = list(getattr(self, "_ranking_ganancias", []))
             titulo = "Ganancias en ventas"
             prefijo = "ganancias_ventas"
             funcion = exportar_ganancias_pdf if formato == "pdf" else exportar_ganancias_excel
         elif tipo == "ajustes":
-            datos = list(getattr(self, "_ajustes_cache", []))
             titulo = "Historial de ajustes"
             prefijo = "historial_ajustes"
             funcion = exportar_ajustes_pdf if formato == "pdf" else exportar_ajustes_excel
         else:
-            return
-
-        if not datos:
-            QMessageBox.information(
-                self, "Sin datos para exportar",
-                f"No hay datos disponibles en «{titulo}».\nNo se generó ningún archivo.",
-            )
             return
 
         if formato == "pdf":
@@ -1365,36 +1419,56 @@ class InventarioWidget(QWidget):
         if not path.lower().endswith(extension):
             path += extension
 
-        try:
+        def tarea(session):
+            if tipo == "inventario":
+                datos = _productos_inventario_sql(session)
+            elif tipo == "ganancias":
+                datos = _calcular_ranking_ganancias_sql(session)[1]
+            else:
+                datos = _ajustes_recientes_sql(session)
+            if not datos:
+                return None
             funcion(datos, path)
-        except PermissionError as e:
-            QMessageBox.critical(
-                self, "Error de permisos",
-                f"No se pudo escribir el archivo en:\n{path}\n\n"
-                f"Verifique que la carpeta tenga permisos de escritura y que el archivo no esté abierto.\n\n{e}",
-            )
-            return
-        except Exception as e:
-            QMessageBox.critical(
-                self, "Error al exportar",
-                f"No se pudo generar el reporte en {extension.upper()}:\n{e}",
-            )
-            return
+            return len(datos)
 
-        res = QMessageBox.question(
-            self, "Exportación exitosa",
-            f"Se exportó «{titulo}» en:\n{path}\n\n¿Desea abrir el archivo ahora?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-
-        if res == QMessageBox.Yes:
-            try:
-                os.startfile(path)
-            except Exception as e:
-                QMessageBox.warning(
-                    self, "No se pudo abrir el archivo",
-                    f"El archivo se generó correctamente, pero no se pudo abrir automáticamente:\n{e}",
+        def al_exito(cantidad):
+            if not cantidad:
+                QMessageBox.information(
+                    self, "Sin datos para exportar",
+                    f"No hay datos disponibles en «{titulo}».\nNo se generó ningún archivo.",
                 )
+                return
+            res = QMessageBox.question(
+                self, "Exportación exitosa",
+                f"Se exportó «{titulo}» en:\n{path}\n\n¿Desea abrir el archivo ahora?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if res == QMessageBox.Yes:
+                try:
+                    os.startfile(path)
+                except Exception as e:
+                    QMessageBox.warning(
+                        self, "No se pudo abrir el archivo",
+                        f"El archivo se generó correctamente, pero no se pudo abrir automáticamente:\n{e}",
+                    )
+
+        def al_error(error):
+            if isinstance(error, PermissionError):
+                QMessageBox.critical(
+                    self, "Error de permisos",
+                    f"No se pudo escribir el archivo en:\n{path}\n\n"
+                    f"Verifique que la carpeta tenga permisos de escritura y que el archivo no esté abierto.\n\n{error}",
+                )
+            else:
+                QMessageBox.critical(
+                    self, "Error al exportar",
+                    f"No se pudo generar el reporte en {extension.upper()}:\n{error}",
+                )
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def _exportar_reporte_pdf(self) -> None:
         self._exportar_reporte("pdf")
@@ -1404,21 +1478,7 @@ class InventarioWidget(QWidget):
 
     def _exportar_bajo_stock(self, formato: str) -> None:
         """Solicita la ruta y genera el reporte de bajo stock en PDF o Excel."""
-        try:
-            productos = self._productos_bajo_stock_ordenados()
-        except Exception as e:
-            QMessageBox.critical(
-                self, "Error al consultar inventario",
-                f"No se pudo obtener la lista de productos con bajo stock:\n{e}",
-            )
-            return
-
-        if not productos:
-            QMessageBox.information(
-                self, "Sin productos con bajo stock",
-                "No hay productos activos cuyo stock actual sea menor o igual al stock mínimo.\n"
-                "No se generó ningún archivo.",
-            )
+        if self._trabajo.activo:
             return
 
         if formato == "pdf":
@@ -1440,36 +1500,53 @@ class InventarioWidget(QWidget):
         if not path.lower().endswith(extension):
             path += extension
 
-        try:
+        def tarea(session):
+            productos = _productos_bajo_stock_exportar_sql(session)
+            if not productos:
+                return None
             funcion(productos, path)
-        except PermissionError as e:
-            QMessageBox.critical(
-                self, "Error de permisos",
-                f"No se pudo escribir el archivo en:\n{path}\n\n"
-                f"Verifique que la carpeta tenga permisos de escritura y que el archivo no esté abierto.\n\n{e}",
-            )
-            return
-        except Exception as e:
-            QMessageBox.critical(
-                self, "Error al exportar",
-                f"No se pudo generar el reporte en {extension.upper()}:\n{e}",
-            )
-            return
+            return len(productos)
 
-        res = QMessageBox.question(
-            self, "Exportación exitosa",
-            f"Se exportaron {len(productos)} producto(s) con bajo stock en:\n{path}\n\n"
-            "¿Desea abrir el archivo ahora?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
-        if res == QMessageBox.Yes:
-            try:
-                os.startfile(path)
-            except Exception as e:
-                QMessageBox.warning(
-                    self, "No se pudo abrir el archivo",
-                    f"El archivo se generó correctamente, pero no se pudo abrir automáticamente:\n{e}",
+        def al_exito(cantidad):
+            if not cantidad:
+                QMessageBox.information(
+                    self, "Sin productos con bajo stock",
+                    "No hay productos activos cuyo stock actual sea menor o igual al stock mínimo.\n"
+                    "No se generó ningún archivo.",
                 )
+                return
+            res = QMessageBox.question(
+                self, "Exportación exitosa",
+                f"Se exportaron {cantidad} producto(s) con bajo stock en:\n{path}\n\n"
+                "¿Desea abrir el archivo ahora?",
+                QMessageBox.Yes | QMessageBox.No,
+            )
+            if res == QMessageBox.Yes:
+                try:
+                    os.startfile(path)
+                except Exception as e:
+                    QMessageBox.warning(
+                        self, "No se pudo abrir el archivo",
+                        f"El archivo se generó correctamente, pero no se pudo abrir automáticamente:\n{e}",
+                    )
+
+        def al_error(error):
+            if isinstance(error, PermissionError):
+                QMessageBox.critical(
+                    self, "Error de permisos",
+                    f"No se pudo escribir el archivo en:\n{path}\n\n"
+                    f"Verifique que la carpeta tenga permisos de escritura y que el archivo no esté abierto.\n\n{error}",
+                )
+            else:
+                QMessageBox.critical(
+                    self, "Error al exportar",
+                    f"No se pudo generar el reporte en {extension.upper()}:\n{error}",
+                )
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def _exportar_bajo_stock_pdf(self) -> None:
         self._exportar_bajo_stock("pdf")

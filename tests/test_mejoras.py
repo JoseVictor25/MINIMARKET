@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import tempfile
+import time
 import unittest
 import zlib
 from decimal import Decimal
@@ -53,6 +54,17 @@ from services.usuario_service import (
 from PyQt5.QtWidgets import QApplication, QFileDialog, QMessageBox, QPushButton
 
 _app = QApplication.instance() or QApplication([])
+
+
+def _esperar_trabajo(widget, timeout: float = 15.0) -> None:
+    """Procesa eventos hasta que la exportación en segundo plano termine."""
+    inicio = time.monotonic()
+    while widget._trabajo.activo:
+        _app.processEvents()
+        if time.monotonic() - inicio > timeout:
+            raise AssertionError("La tarea en segundo plano no terminó a tiempo")
+        time.sleep(0.01)
+    _app.processEvents()
 
 
 # ── Utilidades de prueba ─────────────────────────────────────────────────────
@@ -313,6 +325,7 @@ class InventarioWidgetExportTest(TempDBTestCase):
                    return_value=QMessageBox.No) as pregunta, \
              patch("ui.inventario_widget.QMessageBox.critical") as critico:
             self.widget._exportar_bajo_stock_excel()
+            _esperar_trabajo(self.widget)
 
         dialogo.assert_called_once()
         pregunta.assert_called_once()
@@ -327,6 +340,7 @@ class InventarioWidgetExportTest(TempDBTestCase):
                    return_value=QMessageBox.No) as pregunta, \
              patch("ui.inventario_widget.QMessageBox.critical") as critico:
             self.widget._exportar_bajo_stock_pdf()
+            _esperar_trabajo(self.widget)
 
         dialogo.assert_called_once()
         pregunta.assert_called_once()
@@ -340,11 +354,15 @@ class InventarioWidgetExportTest(TempDBTestCase):
         self.session.commit()
         self.widget.session.expire_all()
 
-        with patch("ui.inventario_widget.QFileDialog.getSaveFileName") as dialogo, \
+        destino = self.tmp_path / "sin_bajo.xlsx"
+        with patch("ui.inventario_widget.QFileDialog.getSaveFileName",
+                   return_value=(str(destino), "")) as dialogo, \
              patch("ui.inventario_widget.QMessageBox.information") as info:
             self.widget._exportar_bajo_stock_excel()
+            _esperar_trabajo(self.widget)
+            self.assertFalse(destino.exists())
 
-        dialogo.assert_not_called()
+        dialogo.assert_called_once()
         info.assert_called_once()
         self.assertIn("No hay productos", info.call_args[0][2])
         self.assertIn("No se generó ningún archivo", info.call_args[0][2])
@@ -358,6 +376,7 @@ class InventarioWidgetExportTest(TempDBTestCase):
              patch("ui.inventario_widget.QMessageBox.critical") as critico, \
              patch("ui.inventario_widget.QMessageBox.question") as pregunta:
             self.widget._exportar_bajo_stock_excel()
+            _esperar_trabajo(self.widget)
 
         critico.assert_called_once()
         self.assertIn("permisos", critico.call_args[0][1].lower())

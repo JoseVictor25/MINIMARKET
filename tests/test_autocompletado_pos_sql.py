@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import contextmanager
 from decimal import Decimal
@@ -255,7 +256,9 @@ class AutocompletadoPOSSQLTest(AutocompletadoPOSBaseTest):
             self.assertEqual(len(pos._items), 1)
             self.assertEqual(pos._items[0]["producto"].id, prod_id)
             self.assertEqual(pos._items[0]["cantidad"], Decimal("3"))
-            QTest.qWait(20)
+            inicio = time.monotonic()
+            while pos.input_barcode.text() and time.monotonic() - inicio < 2.0:
+                QTest.qWait(10)
             self.assertEqual(pos.input_barcode.text(), "")
         finally:
             pos.close()

@@ -24,6 +24,7 @@ from database import SessionLocal, get_session
 from models.usuario import Usuario
 from config import CURRENCY, APP_NAME
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
+from ui.trabajo_async import ControladorTrabajo
 from services.reporte_service import (
     obtener_metricas_generales,
     obtener_ventas_cronologicas,
@@ -41,6 +42,8 @@ class ReportesWidget(QWidget):
     def __init__(self, usuario: Usuario, parent=None):
         super().__init__(parent)
         self.usuario = usuario
+        self._session_factory = SessionLocal
+        self._trabajo = ControladorTrabajo(self)
         self._build_ui()
         # Período por defecto: Este Mes
         self._set_periodo_mes_actual()
@@ -628,22 +631,38 @@ class ReportesWidget(QWidget):
     # ── Exportaciones (PDF y Excel) ───────────────────────────────────────────
 
     def _generar_pdf(self):
+        if self._trabajo.activo:
+            return
         f_inicio, f_fin = self._obtener_fechas_filtro()
         cajero_id = self.combo_cajero.currentData()
 
-        try:
-            with get_session() as session:
-                pdf_ruta = generar_reporte_pdf(session, f_inicio, f_fin, cajero_id)
+        def tarea(session):
+            return generar_reporte_pdf(session, f_inicio, f_fin, cajero_id)
 
+        def al_exito(pdf_ruta):
             if pdf_ruta and Path(pdf_ruta).exists():
                 try:
                     os.startfile(str(pdf_ruta))
                 except Exception:
-                    QMessageBox.information(self, "Informe PDF", f"Informe generado exitosamente en:\n{pdf_ruta}")
-        except Exception as e:
-            QMessageBox.critical(self, "Error al Generar PDF", f"No se pudo generar el informe:\n{e}")
+                    QMessageBox.information(
+                        self, "Informe PDF",
+                        f"Informe generado exitosamente en:\n{pdf_ruta}",
+                    )
+
+        def al_error(error):
+            QMessageBox.critical(
+                self, "Error al Generar PDF",
+                f"No se pudo generar el informe:\n{error}",
+            )
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def _exportar_excel(self):
+        if self._trabajo.activo:
+            return
         f_inicio, f_fin = self._obtener_fechas_filtro()
         cajero_id = self.combo_cajero.currentData()
 
@@ -661,12 +680,12 @@ class ReportesWidget(QWidget):
         if not destino.lower().endswith(".xlsx"):
             destino += ".xlsx"
 
-        try:
-            with get_session() as session:
-                archivo = exportar_ventas_xlsx(
-                    session, f_inicio, f_fin, cajero_id, Path(destino)
-                )
+        def tarea(session):
+            return exportar_ventas_xlsx(
+                session, f_inicio, f_fin, cajero_id, Path(destino)
+            )
 
+        def al_exito(archivo):
             resp = QMessageBox.question(
                 self,
                 "Exportación Exitosa",
@@ -679,11 +698,21 @@ class ReportesWidget(QWidget):
                     os.startfile(str(archivo))
                 except Exception:
                     pass
-        except PermissionError as e:
-            QMessageBox.critical(
-                self, "Error de permisos",
-                f"No se pudo escribir el archivo en:\n{destino}\n\n"
-                f"Verifique que no esté abierto en Excel y que la carpeta tenga permisos.\n\n{e}",
-            )
-        except Exception as e:
-            QMessageBox.critical(self, "Error al Exportar", f"No se pudo exportar a Excel:\n{e}")
+
+        def al_error(error):
+            if isinstance(error, PermissionError):
+                QMessageBox.critical(
+                    self, "Error de permisos",
+                    f"No se pudo escribir el archivo en:\n{destino}\n\n"
+                    f"Verifique que no esté abierto en Excel y que la carpeta tenga permisos.\n\n{error}",
+                )
+            else:
+                QMessageBox.critical(
+                    self, "Error al Exportar",
+                    f"No se pudo exportar a Excel:\n{error}",
+                )
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )

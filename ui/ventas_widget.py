@@ -32,6 +32,54 @@ from services.export_service import exportar_ventas_excel, exportar_ventas_pdf
 from config import CURRENCY, APP_NAME, PAGE_SIZE
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
 from ui.qr_dialog import VisualizadorImagenDialog
+from ui.trabajo_async import ControladorTrabajo
+
+
+def _query_ventas_filtradas_sql(session, params: dict, columnas=None):
+    """Consulta SQL con los filtros del listado, usable desde cualquier sesión."""
+    if columnas is None:
+        query = session.query(Venta)
+    else:
+        query = session.query(*columnas)
+    inicio = params.get("inicio")
+    fin = params.get("fin")
+    usuario_id = params.get("usuario_id")
+    if usuario_id is not None:
+        query = query.filter(Venta.usuario_id == usuario_id)
+    if inicio and fin:
+        query = query.filter(Venta.fecha >= inicio, Venta.fecha <= fin)
+
+    filtro_txt = params.get("texto") or ""
+    if filtro_txt:
+        like = f"%{filtro_txt}%"
+        query = (
+            query.outerjoin(Usuario, Usuario.id == Venta.usuario_id)
+            .outerjoin(Cliente, Cliente.id == Venta.cliente_id)
+            .filter(or_(
+                cast(Venta.numero_transaccion, String).ilike(like),
+                Usuario.username.ilike(like),
+                Cliente.razon_social.ilike(like),
+                Cliente.nit.ilike(like),
+                Venta.metodo_pago.ilike(like),
+                Venta.estado.ilike(like),
+                func.strftime("%d/%m/%Y", Venta.fecha).ilike(like),
+            ))
+        )
+    return query
+
+
+def _cargar_ventas_para_exportar(session, params: dict) -> list[Venta]:
+    """Carga todas las ventas del filtro (no solo la página) en la sesión dada."""
+    return (
+        _query_ventas_filtradas_sql(session, params)
+        .options(
+            joinedload(Venta.usuario),
+            joinedload(Venta.cliente),
+            joinedload(Venta.detalles).joinedload(DetalleVenta.producto),
+        )
+        .order_by(Venta.fecha.desc(), Venta.id.desc())
+        .all()
+    )
 
 
 def _crear_kpi_card(titulo: str, valor_init: str, color_hex: str, subtexto: str = "") -> tuple[QFrame, QLabel, QLabel]:
@@ -297,6 +345,8 @@ class VentasWidget(QWidget):
         super().__init__(parent)
         self.usuario = usuario
         self.session = SessionLocal()
+        self._session_factory = SessionLocal
+        self._trabajo = ControladorTrabajo(self)
         self._pagina_actual = 1
         self._total_registros = 0
         self._build_ui()
@@ -705,35 +755,21 @@ class VentasWidget(QWidget):
         else:
             return None, None, "Todos los registros"
 
+    def _parametros_filtro(self) -> dict:
+        inicio, fin, periodo_str = self._obtener_fechas_filtro()
+        return {
+            "inicio": inicio,
+            "fin": fin,
+            "periodo_str": periodo_str,
+            "usuario_id": None if self.usuario.es_admin() else self.usuario.id,
+            "texto": self.input_buscar.text().strip(),
+        }
+
     def _query_ventas_filtradas(self, columnas=None):
         """Consulta base con todos los filtros del listado (sin paginar)."""
-        if columnas is None:
-            query = self.session.query(Venta)
-        else:
-            query = self.session.query(*columnas)
-        inicio, fin, _ = self._obtener_fechas_filtro()
-        if not self.usuario.es_admin():
-            query = query.filter(Venta.usuario_id == self.usuario.id)
-        if inicio and fin:
-            query = query.filter(Venta.fecha >= inicio, Venta.fecha <= fin)
-
-        filtro_txt = self.input_buscar.text().strip()
-        if filtro_txt:
-            like = f"%{filtro_txt}%"
-            query = (
-                query.outerjoin(Usuario, Usuario.id == Venta.usuario_id)
-                .outerjoin(Cliente, Cliente.id == Venta.cliente_id)
-                .filter(or_(
-                    cast(Venta.numero_transaccion, String).ilike(like),
-                    Usuario.username.ilike(like),
-                    Cliente.razon_social.ilike(like),
-                    Cliente.nit.ilike(like),
-                    Venta.metodo_pago.ilike(like),
-                    Venta.estado.ilike(like),
-                    func.strftime("%d/%m/%Y", Venta.fecha).ilike(like),
-                ))
-            )
-        return query
+        return _query_ventas_filtradas_sql(
+            self.session, self._parametros_filtro(), columnas
+        )
 
     def _cargar_desde_filtro(self):
         """Al cambiar un filtro se detiene la espera y se vuelve a la página 1."""
@@ -1042,31 +1078,29 @@ class VentasWidget(QWidget):
 
     def _ventas_para_exportar(self) -> list[Venta]:
         """Todas las ventas que cumplen el filtro, no solo la página visible."""
-        return (
-            self._query_ventas_filtradas()
-            .options(
-                joinedload(Venta.usuario),
-                joinedload(Venta.cliente),
-                joinedload(Venta.detalles),
-            )
-            .order_by(Venta.fecha.desc(), Venta.id.desc())
-            .all()
-        )
+        return _cargar_ventas_para_exportar(self.session, self._parametros_filtro())
 
     def _exportar_excel(self):
-        ventas = self._ventas_para_exportar()
-        if not ventas:
-            QMessageBox.warning(self, "Sin Datos", "No hay ventas registradas en el período seleccionado para exportar.")
+        if self._trabajo.activo:
             return
-
-        _, _, periodo_str = self._obtener_fechas_filtro()
+        params = self._parametros_filtro()
+        periodo_str = params["periodo_str"]
         def_name = f"ventas_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         path, _ = QFileDialog.getSaveFileName(self, "Exportar Ventas a Excel", def_name, "Archivos Excel (*.xlsx)")
         if not path:
             return
 
-        try:
+        def tarea(session):
+            ventas = _cargar_ventas_para_exportar(session, params)
+            if not ventas:
+                return False
             exportar_ventas_excel(ventas, path, periodo_str)
+            return True
+
+        def al_exito(hay_datos):
+            if not hay_datos:
+                QMessageBox.warning(self, "Sin Datos", "No hay ventas registradas en el período seleccionado para exportar.")
+                return
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de ventas en Excel se guardó correctamente en:\n{path}\n\n¿Desea abrir el archivo ahora?",
@@ -1074,23 +1108,36 @@ class VentasWidget(QWidget):
             )
             if res == QMessageBox.Yes:
                 os.startfile(path)
-        except Exception as e:
-            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo Excel:\n{e}")
+
+        def al_error(error):
+            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo Excel:\n{error}")
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def _exportar_pdf(self):
-        ventas = self._ventas_para_exportar()
-        if not ventas:
-            QMessageBox.warning(self, "Sin Datos", "No hay ventas registradas en el período seleccionado para exportar.")
+        if self._trabajo.activo:
             return
-
-        _, _, periodo_str = self._obtener_fechas_filtro()
+        params = self._parametros_filtro()
+        periodo_str = params["periodo_str"]
         def_name = f"ventas_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
         path, _ = QFileDialog.getSaveFileName(self, "Exportar Ventas a PDF", def_name, "Archivos PDF (*.pdf)")
         if not path:
             return
 
-        try:
+        def tarea(session):
+            ventas = _cargar_ventas_para_exportar(session, params)
+            if not ventas:
+                return False
             exportar_ventas_pdf(ventas, path, periodo_str)
+            return True
+
+        def al_exito(hay_datos):
+            if not hay_datos:
+                QMessageBox.warning(self, "Sin Datos", "No hay ventas registradas en el período seleccionado para exportar.")
+                return
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de ventas en PDF se generó exitosamente en:\n{path}\n\n¿Desea abrir el documento ahora?",
@@ -1098,8 +1145,14 @@ class VentasWidget(QWidget):
             )
             if res == QMessageBox.Yes:
                 os.startfile(path)
-        except Exception as e:
-            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo PDF:\n{e}")
+
+        def al_error(error):
+            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo PDF:\n{error}")
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def closeEvent(self, event):
         if hasattr(self, "_timer_busqueda"):

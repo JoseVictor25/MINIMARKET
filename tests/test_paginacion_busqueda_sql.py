@@ -4,6 +4,7 @@ from __future__ import annotations
 import os
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -30,6 +31,17 @@ from models.usuario import Usuario
 from models.venta import DetalleVenta, Venta
 
 _app = QApplication.instance() or QApplication([])
+
+
+def _esperar_trabajo(widget, timeout: float = 15.0) -> None:
+    """Procesa eventos hasta que la exportación en segundo plano termine."""
+    inicio = time.monotonic()
+    while widget._trabajo.activo:
+        _app.processEvents()
+        if time.monotonic() - inicio > timeout:
+            raise AssertionError("La tarea en segundo plano no terminó a tiempo")
+        time.sleep(0.01)
+    _app.processEvents()
 
 
 class PaginacionBaseTest(unittest.TestCase):
@@ -183,6 +195,7 @@ class VentasPaginacionTest(PaginacionBaseTest):
             return_value=QMessageBox.No,
         ):
             w._exportar_excel()
+            _esperar_trabajo(w)
         self.assertEqual(len(exportadas), total_filas)
         self.assertEqual(len(w._ventas_para_exportar()), total_filas)
         w.close()
@@ -276,6 +289,7 @@ class ComprasPaginacionTest(PaginacionBaseTest):
             return_value=QMessageBox.No,
         ):
             w._exportar_pdf()
+            _esperar_trabajo(w)
         self.assertEqual(len(exportadas), 209)
         w.close()
 

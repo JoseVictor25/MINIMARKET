@@ -21,6 +21,7 @@ from services.ticket_service import respaldar_base_de_datos, respaldar_automatic
 from services.inventario_service import productos_con_stock_bajo, contar_productos_stock_bajo
 from database import SessionLocal
 from ui.styles import PALETTE, normalizar_botones, igualar_fila
+from ui.trabajo_async import ControladorTrabajo
 
 # Widgets de cada sección
 from ui.pos_widget       import POSWidget
@@ -271,6 +272,7 @@ class MainWindow(QMainWindow):
         self.solicito_cerrar_sesion = False
         self._timer_alertas = None
         self._widgets: dict[str, QWidget] = {}
+        self._trabajo_respaldo = ControladorTrabajo(self)
         self._ancho_sidebar = 220
         self._build_ui()
         normalizar_botones(self.sidebar_container)
@@ -610,19 +612,34 @@ class MainWindow(QMainWindow):
             session.close()
 
     def _respaldar(self):
+        controlador = getattr(self, "_trabajo_respaldo", None)
+        if controlador is None:
+            controlador = ControladorTrabajo(self)
+            self._trabajo_respaldo = controlador
+        if controlador.activo:
+            return
         destino_dir = QFileDialog.getExistingDirectory(
             self, "Seleccionar carpeta de respaldo", str(Path.home())
         )
         if not destino_dir:
             return
-        try:
-            archivo = respaldar_base_de_datos(DB_PATH, Path(destino_dir))
+
+        def tarea():
+            return respaldar_base_de_datos(DB_PATH, Path(destino_dir))
+
+        def al_exito(archivo):
             QMessageBox.information(
                 self, "Respaldo exitoso",
                 f"Base de datos respaldada en:\n{archivo}"
             )
-        except Exception as e:
-            QMessageBox.critical(self, "Error", f"No se pudo realizar el respaldo: {e}")
+
+        def al_error(error):
+            QMessageBox.critical(self, "Error", f"No se pudo realizar el respaldo: {error}")
+
+        controlador.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=None,
+        )
 
     def _cerrar_sesion(self):
         dlg = CerrarSesionDialog(self.usuario, parent=self)

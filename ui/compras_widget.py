@@ -36,6 +36,55 @@ from services.compra_service import (
 from services.export_service import exportar_compras_excel, exportar_compras_pdf
 from config import CURRENCY, APP_NAME, PAGE_SIZE
 from ui.styles import PALETTE, BUTTON_METRICS, configurar_calendario_elegante, normalizar_botones, igualar_fila
+from ui.trabajo_async import ControladorTrabajo
+
+
+def _query_compras_filtradas_sql(session, params: dict, columnas=None):
+    """Consulta SQL con los filtros del listado, usable desde cualquier sesión."""
+    if columnas is None:
+        query = session.query(Compra)
+    else:
+        query = session.query(*columnas)
+
+    inicio = params.get("inicio")
+    fin = params.get("fin")
+    if inicio and fin:
+        query = query.filter(Compra.fecha >= inicio, Compra.fecha <= fin)
+
+    prov_id = params.get("proveedor_id")
+    if prov_id:
+        query = query.filter(Compra.proveedor_id == prov_id)
+
+    filtro_txt = params.get("texto") or ""
+    if filtro_txt:
+        like = f"%{filtro_txt}%"
+        query = (
+            query.outerjoin(Proveedor, Proveedor.id == Compra.proveedor_id)
+            .outerjoin(Usuario, Usuario.id == Compra.usuario_id)
+            .filter(or_(
+                cast(Compra.id, String).ilike(like),
+                Compra.numero_factura.ilike(like),
+                Proveedor.razon_social.ilike(like),
+                Proveedor.nit.ilike(like),
+                Usuario.username.ilike(like),
+                Compra.observacion.ilike(like),
+            ))
+        )
+    return query
+
+
+def _cargar_compras_para_exportar(session, params: dict) -> list[Compra]:
+    """Carga todas las compras del filtro (no solo la página) en la sesión dada."""
+    return (
+        _query_compras_filtradas_sql(session, params)
+        .options(
+            joinedload(Compra.proveedor),
+            joinedload(Compra.usuario),
+            joinedload(Compra.detalles).joinedload(DetalleCompra.producto),
+        )
+        .order_by(Compra.fecha.desc(), Compra.id.desc())
+        .all()
+    )
 
 
 class NuevaCompraDialog(QDialog):
@@ -771,6 +820,8 @@ class ComprasWidget(QWidget):
         super().__init__(parent)
         self.usuario = usuario
         self.session = SessionLocal()
+        self._session_factory = SessionLocal
+        self._trabajo = ControladorTrabajo(self)
         self._pagina_actual = 1
         self._total_registros = 0
         self._build_ui()
@@ -1160,39 +1211,24 @@ class ComprasWidget(QWidget):
         else:
             return None, None, "Todos los registros"
 
-    def _query_compras_filtradas(self, columnas=None):
-        """Consulta base con todos los filtros del listado (sin paginar)."""
-        if columnas is None:
-            query = self.session.query(Compra)
-        else:
-            query = self.session.query(*columnas)
-
-        inicio, fin, _ = self._obtener_fechas_filtro()
-        if inicio and fin:
-            query = query.filter(Compra.fecha >= inicio, Compra.fecha <= fin)
-
+    def _parametros_filtro(self) -> dict:
+        inicio, fin, periodo_str = self._obtener_fechas_filtro()
         prov_id = None
         if hasattr(self, "combo_prov_filtro"):
             prov_id = self.combo_prov_filtro.currentData()
-        if prov_id:
-            query = query.filter(Compra.proveedor_id == prov_id)
+        return {
+            "inicio": inicio,
+            "fin": fin,
+            "periodo_str": periodo_str,
+            "proveedor_id": prov_id,
+            "texto": self.input_buscar.text().strip() if hasattr(self, "input_buscar") else "",
+        }
 
-        filtro_txt = self.input_buscar.text().strip() if hasattr(self, "input_buscar") else ""
-        if filtro_txt:
-            like = f"%{filtro_txt}%"
-            query = (
-                query.outerjoin(Proveedor, Proveedor.id == Compra.proveedor_id)
-                .outerjoin(Usuario, Usuario.id == Compra.usuario_id)
-                .filter(or_(
-                    cast(Compra.id, String).ilike(like),
-                    Compra.numero_factura.ilike(like),
-                    Proveedor.razon_social.ilike(like),
-                    Proveedor.nit.ilike(like),
-                    Usuario.username.ilike(like),
-                    Compra.observacion.ilike(like),
-                ))
-            )
-        return query
+    def _query_compras_filtradas(self, columnas=None):
+        """Consulta base con todos los filtros del listado (sin paginar)."""
+        return _query_compras_filtradas_sql(
+            self.session, self._parametros_filtro(), columnas
+        )
 
     def _cargar_desde_filtro(self):
         """Al cambiar un filtro se detiene la espera y se vuelve a la página 1."""
@@ -1216,16 +1252,7 @@ class ComprasWidget(QWidget):
 
     def _compras_para_exportar(self) -> list[Compra]:
         """Todas las compras que cumplen el filtro, no solo la página visible."""
-        return (
-            self._query_compras_filtradas()
-            .options(
-                joinedload(Compra.proveedor),
-                joinedload(Compra.usuario),
-                joinedload(Compra.detalles),
-            )
-            .order_by(Compra.fecha.desc(), Compra.id.desc())
-            .all()
-        )
+        return _cargar_compras_para_exportar(self.session, self._parametros_filtro())
 
     def _cargar_compras(self):
         _, _, periodo_str = self._obtener_fechas_filtro()
@@ -1449,19 +1476,26 @@ class ComprasWidget(QWidget):
             )
 
     def _exportar_excel(self):
-        compras = self._compras_para_exportar()
-        if not compras:
-            QMessageBox.warning(self, "Sin Datos", "No hay compras registradas en el período seleccionado para exportar.")
+        if self._trabajo.activo:
             return
-
-        _, _, periodo_str = self._obtener_fechas_filtro()
+        params = self._parametros_filtro()
+        periodo_str = params["periodo_str"]
         def_name = f"compras_{datetime.now().strftime('%Y%m%d_%H%M%S')}.xlsx"
         path, _ = QFileDialog.getSaveFileName(self, "Exportar Compras a Excel", def_name, "Archivos Excel (*.xlsx)")
         if not path:
             return
 
-        try:
+        def tarea(session):
+            compras = _cargar_compras_para_exportar(session, params)
+            if not compras:
+                return False
             exportar_compras_excel(compras, path, periodo_str)
+            return True
+
+        def al_exito(hay_datos):
+            if not hay_datos:
+                QMessageBox.warning(self, "Sin Datos", "No hay compras registradas en el período seleccionado para exportar.")
+                return
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de compras en Excel se guardó correctamente en:\n{path}\n\n¿Desea abrir el archivo ahora?",
@@ -1469,23 +1503,36 @@ class ComprasWidget(QWidget):
             )
             if res == QMessageBox.Yes:
                 os.startfile(path)
-        except Exception as e:
-            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo Excel:\n{e}")
+
+        def al_error(error):
+            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo Excel:\n{error}")
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def _exportar_pdf(self):
-        compras = self._compras_para_exportar()
-        if not compras:
-            QMessageBox.warning(self, "Sin Datos", "No hay compras registradas en el período seleccionado para exportar.")
+        if self._trabajo.activo:
             return
-
-        _, _, periodo_str = self._obtener_fechas_filtro()
+        params = self._parametros_filtro()
+        periodo_str = params["periodo_str"]
         def_name = f"compras_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
         path, _ = QFileDialog.getSaveFileName(self, "Exportar Compras a PDF", def_name, "Archivos PDF (*.pdf)")
         if not path:
             return
 
-        try:
+        def tarea(session):
+            compras = _cargar_compras_para_exportar(session, params)
+            if not compras:
+                return False
             exportar_compras_pdf(compras, path, periodo_str)
+            return True
+
+        def al_exito(hay_datos):
+            if not hay_datos:
+                QMessageBox.warning(self, "Sin Datos", "No hay compras registradas en el período seleccionado para exportar.")
+                return
             res = QMessageBox.question(
                 self, "Exportación Exitosa",
                 f"El reporte de compras en PDF se generó exitosamente en:\n{path}\n\n¿Desea abrir el documento ahora?",
@@ -1493,8 +1540,14 @@ class ComprasWidget(QWidget):
             )
             if res == QMessageBox.Yes:
                 os.startfile(path)
-        except Exception as e:
-            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo PDF:\n{e}")
+
+        def al_error(error):
+            QMessageBox.critical(self, "Error al Exportar", f"No se pudo generar el archivo PDF:\n{error}")
+
+        self._trabajo.ejecutar(
+            tarea, al_exito=al_exito, al_error=al_error,
+            session_factory=self._session_factory,
+        )
 
     def closeEvent(self, event):
         if hasattr(self, "_timer_busqueda"):
