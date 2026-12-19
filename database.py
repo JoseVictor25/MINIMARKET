@@ -81,7 +81,10 @@ _COLUMNAS_COMPRAS = (
 )
 _INDICE_COMPRAS_FACTURA = "uq_compras_proveedor_factura"
 
-# Compras por presentación (Fase 3, corrida 3A).
+# Compras por presentación y costo promedio (Fase 3, corrida 3A).
+_COLUMNAS_PRODUCTOS = (
+    ("costo_promedio_c", "ALTER TABLE productos ADD COLUMN costo_promedio_c INTEGER"),
+)
 _COLUMNAS_DETALLE_COMPRAS = (
     ("presentacion_id", "ALTER TABLE detalle_compras ADD COLUMN presentacion_id INTEGER REFERENCES presentaciones(id)"),
     ("presentacion_nombre", "ALTER TABLE detalle_compras ADD COLUMN presentacion_nombre VARCHAR(60) NOT NULL DEFAULT 'Unidad'"),
@@ -175,6 +178,11 @@ def _hay_migraciones_pendientes(conn) -> bool:
             return True
     if _tabla_existe(conn, "productos"):
         if not _tabla_existe(conn, "presentaciones"):
+            return True
+        if any(
+            col not in _columnas_tabla(conn, "productos")
+            for col, _ in _COLUMNAS_PRODUCTOS
+        ):
             return True
         sin_unidad = conn.execute(text(
             "SELECT 1 FROM productos p WHERE NOT EXISTS ("
@@ -282,6 +290,17 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
                     f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDICE_COMPRAS_FACTURA} "
                     "ON compras (proveedor_id, numero_factura)"
                 ))
+
+        # Productos: costo promedio inicial = precio de compra actual.
+        if _tabla_existe(conn, "productos"):
+            columnas_productos = _columnas_tabla(conn, "productos")
+            for col, sql in _COLUMNAS_PRODUCTOS:
+                if col not in columnas_productos:
+                    conn.execute(text(sql))
+            conn.execute(text(
+                "UPDATE productos SET costo_promedio_c = COALESCE(precio_compra_c, 0) "
+                "WHERE costo_promedio_c IS NULL"
+            ))
 
         # Presentaciones: cada producto existente recibe "Unidad" (factor 1).
         if _tabla_existe(conn, "productos"):

@@ -43,6 +43,10 @@ class Producto(Base):
     # Precios almacenados en centavos (INTEGER)
     _precio_compra_c: Mapped[int] = mapped_column("precio_compra_c", Integer, nullable=False, default=0)
     _precio_venta_c: Mapped[int] = mapped_column("precio_venta_c", Integer, nullable=False, default=0)
+    # Costo promedio ponderado por unidad (centavos). Se recalcula en cada compra.
+    _costo_promedio_c: Mapped[int | None] = mapped_column(
+        "costo_promedio_c", Integer, nullable=True
+    )
 
     # Stock almacenado en milésimas (1000 = 1 unidad) para permitir fracciones
     _stock_actual_m: Mapped[int] = mapped_column("stock_actual_m", Integer, nullable=False, default=0)
@@ -87,6 +91,17 @@ class Producto(Base):
     def precio_venta_bs(self, valor):
         self._precio_venta_c = _a_centavos(valor)
 
+    @property
+    def costo_promedio_bs(self) -> Decimal:
+        """Costo promedio ponderado por unidad (o el precio de compra si aún no se fijó)."""
+        if self._costo_promedio_c is None:
+            return self.precio_compra_bs
+        return _de_centavos(self._costo_promedio_c)
+
+    @costo_promedio_bs.setter
+    def costo_promedio_bs(self, valor):
+        self._costo_promedio_c = _a_centavos(valor)
+
     # ── Propiedades de stock ──────────────────────────────────────────────────
     @property
     def stock_actual(self) -> Decimal:
@@ -110,6 +125,13 @@ class Producto(Base):
 
     def __repr__(self):
         return f"<Producto {self.codigo_barras} - {self.descripcion}>"
+
+
+@event.listens_for(Producto, "before_insert")
+def _inicializar_costo_promedio(_mapper, connection, target):
+    """Los productos nuevos comienzan con su precio de compra como costo promedio."""
+    if target._costo_promedio_c is None:
+        target._costo_promedio_c = target._precio_compra_c or 0
 
 
 @event.listens_for(Producto, "after_insert")
