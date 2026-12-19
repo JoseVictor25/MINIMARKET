@@ -56,6 +56,9 @@ COL_PRECIO      = 5
 COL_SUBTOTAL    = 6
 COL_ACCIONES    = 7
 
+# Máximo de sugerencias que devuelve el autocompletado del POS (punto 9).
+AUTOCOMPLETE_LIMIT = 20
+
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  DIÁLOGO DE BÚSQUEDA RÁPIDA DE PRODUCTOS
@@ -2917,6 +2920,11 @@ class POSWidget(QWidget):
 
     def _setup_autocomplete(self):
         """Configura el autocompletado en tiempo real con ventana emergente interactiva."""
+        self._timer_autocomplete = QTimer(self)
+        self._timer_autocomplete.setSingleShot(True)
+        self._timer_autocomplete.setInterval(300)
+        self._timer_autocomplete.timeout.connect(self._buscar_sugerencias_autocompletado)
+
         self._completer_model = QStandardItemModel(self)
         self.completer = QCompleter(self._completer_model, self)
         self.completer.setCaseSensitivity(Qt.CaseInsensitive)
@@ -2973,48 +2981,80 @@ class POSWidget(QWidget):
         """)
 
         self.completer.activated[QModelIndex].connect(self._on_completer_item_activated)
-        self.input_barcode.setCompleter(self.completer)
+        # Conectar textEdited antes de setCompleter evita que el QCompleter
+        # muestre sugerencias antiguas mientras corre el debounce.
         self.input_barcode.textEdited.connect(self._on_barcode_text_edited)
+        self.input_barcode.setCompleter(self.completer)
         self.input_barcode.installEventFilter(self)
-        self._actualizar_autocompletado()
 
     def _actualizar_autocompletado(self):
-        """Recarga la lista de productos activos para autocompletado en tiempo real."""
+        """Descarta las sugerencias en memoria; la próxima búsqueda consulta SQL."""
+        self._timer_autocomplete.stop()
         self._completer_model.clear()
-        try:
-            productos = self.session.query(Producto).filter_by(activo=True).order_by(Producto.descripcion).all()
-            for p in productos:
-                stock_txt = f"{p.stock_actual:.0f} {p.unidad_medida}"
-                texto = f"{p.descripcion}   —   {CURRENCY} {p.precio_venta_bs:.2f}   (Stock: {stock_txt})   [{p.codigo_barras}]"
-                item = QStandardItem(texto)
-                item.setData(p, Qt.UserRole)
-                item.setSizeHint(QSize(0, 42))  # Altura exacta de fila para que NUNCA se recorte
-                self._completer_model.appendRow(item)
-        except Exception:
-            pass
+        self.completer.popup().hide()
+
+    def _texto_busqueda_autocomplete(self, texto: str) -> str:
+        cleaned = (texto or "").strip()
+        if "*" in cleaned:
+            return cleaned.split("*", 1)[1].strip()
+        return cleaned
+
+    def _query_productos_autocomplete(self, texto: str) -> list[Producto]:
+        """Busca productos activos en SQL con LIMIT 20 y datos frescos de stock."""
+        query = self.session.query(Producto).filter(Producto.activo == True)
+        termino = (texto or "").strip()
+        if termino:
+            like = f"%{termino}%"
+            query = query.filter(or_(
+                Producto.descripcion.ilike(like),
+                Producto.codigo_barras.ilike(like),
+            ))
+        return (
+            query.order_by(Producto.descripcion)
+            .limit(AUTOCOMPLETE_LIMIT)
+            .execution_options(populate_existing=True)
+            .all()
+        )
+
+    def _poblar_completer(self, productos: list[Producto]):
+        self._completer_model.clear()
+        for p in productos:
+            stock_txt = f"{p.stock_actual:.0f} {p.unidad_medida}"
+            texto = (
+                f"{p.descripcion}   —   {CURRENCY} {p.precio_venta_bs:.2f}"
+                f"   (Stock: {stock_txt})   [{p.codigo_barras}]"
+            )
+            item = QStandardItem(texto)
+            item.setData(p, Qt.UserRole)
+            item.setSizeHint(QSize(0, 42))  # Altura exacta de fila para que NUNCA se recorte
+            self._completer_model.appendRow(item)
 
     def _mostrar_todos_los_productos(self):
-        """Despliega la lista completa con todos los productos registrados."""
-        if self._completer_model.rowCount() == 0:
-            self._actualizar_autocompletado()
+        """Despliega hasta 20 productos activos, consultados directamente en SQL."""
+        self._timer_autocomplete.stop()
+        productos = self._query_productos_autocomplete("")
+        self._poblar_completer(productos)
+        if not productos:
+            self.completer.popup().hide()
+            return
         self.completer.setCompletionPrefix("")
         self.completer.complete()
 
-    def _on_barcode_text_edited(self, text: str):
-        """Filtra en tiempo real según lo que escribe el cajero (soporta 3*coca)."""
-        cleaned = text.strip()
-        if not cleaned:
-            # Si el campo se limpia, muestra todos los productos disponibles
-            self._mostrar_todos_los_productos()
+    def _on_barcode_text_edited(self, _text: str):
+        """Programa la búsqueda SQL tras 300 ms desde la última tecla."""
+        self._timer_autocomplete.stop()
+        self._completer_model.clear()
+        self.completer.popup().hide()
+        self._timer_autocomplete.start()
+
+    def _buscar_sugerencias_autocompletado(self):
+        termino = self._texto_busqueda_autocomplete(self.input_barcode.text())
+        productos = self._query_productos_autocomplete(termino)
+        self._poblar_completer(productos)
+        if not productos:
+            self.completer.popup().hide()
             return
-
-        if "*" in text:
-            partes = text.split("*", 1)
-            query = partes[1].strip() if len(partes) > 1 else ""
-            self.completer.setCompletionPrefix(query)
-        else:
-            self.completer.setCompletionPrefix(cleaned)
-
+        self.completer.setCompletionPrefix(termino)
         self.completer.complete()
 
     def eventFilter(self, obj, event):
@@ -3042,6 +3082,8 @@ class POSWidget(QWidget):
 
     def _on_completer_item_activated(self, index: QModelIndex):
         """Se activa al presionar Enter sobre una sugerencia o al hacer click en ella."""
+        self._timer_autocomplete.stop()
+        self.completer.popup().hide()
         item = self._completer_model.itemFromIndex(index)
         if not item:
             return
@@ -3069,6 +3111,8 @@ class POSWidget(QWidget):
     # ── Manejo de Código de Barras y Productos ────────────────────────────────
 
     def _agregar_por_barcode(self):
+        self._timer_autocomplete.stop()
+        self.completer.popup().hide()
         if getattr(self, "_just_completed", False):
             self._just_completed = False
             return
@@ -3964,5 +4008,7 @@ class POSWidget(QWidget):
         lbl.raise_()
 
     def closeEvent(self, event):
+        if hasattr(self, "_timer_autocomplete"):
+            self._timer_autocomplete.stop()
         self.session.close()
         super().closeEvent(event)

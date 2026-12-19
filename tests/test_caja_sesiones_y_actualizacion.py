@@ -591,6 +591,12 @@ class InventarioStockTest(TempDBTestCase):
 
         fila = self._fila_codigo(inv.tabla_inv, "S001")
         stock_inv = inv.tabla_inv.item(fila, 3).text()
+        # El autocompletado ya no precarga el catálogo: consulta en SQL al buscar.
+        self.assertEqual(pos._completer_model.rowCount(), 0)
+        pos.input_barcode.setText("Coca")
+        pos._on_barcode_text_edited("Coca")
+        pos._timer_autocomplete.stop()
+        pos._buscar_sugerencias_autocompletado()
         stock_pos = None
         for i in range(pos._completer_model.rowCount()):
             texto = pos._completer_model.item(i).text()

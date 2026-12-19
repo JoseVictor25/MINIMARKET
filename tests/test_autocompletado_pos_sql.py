@@ -1,0 +1,265 @@
+"""Punto 9: autocompletado del POS con consulta SQL limitada a 20 productos."""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import contextmanager
+from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_ROOT))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtTest import QTest
+from PyQt5.QtWidgets import QApplication
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import sessionmaker
+
+from database import Base
+import models  # noqa: F401
+from models.categoria import Categoria
+from models.producto import Producto
+from models.usuario import Usuario
+
+_app = QApplication.instance() or QApplication([])
+
+
+class AutocompletadoPOSBaseTest(unittest.TestCase):
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp_path = Path(self.tmp.name)
+        self.engine = create_engine(
+            f"sqlite:///{self.tmp_path / 'pruebas.db'}",
+            connect_args={"check_same_thread": False},
+        )
+        Base.metadata.create_all(self.engine)
+        self.Session = sessionmaker(
+            bind=self.engine, autoflush=False, autocommit=False,
+            expire_on_commit=False,
+        )
+        s = self.Session()
+        self.admin = Usuario(
+            username="admin_pos", nombre_completo="Admin POS",
+            rol="admin,cajero", activo=True,
+        )
+        self.admin.set_password("Clave123")
+        self.categoria = Categoria(nombre="Pruebas POS", descripcion="")
+        s.add_all([self.admin, self.categoria])
+        s.flush()
+        self.admin_id = self.admin.id
+        self.categoria_id = self.categoria.id
+        s.commit()
+        s.close()
+
+    def tearDown(self):
+        self.engine.dispose()
+        self.tmp.cleanup()
+
+    @contextmanager
+    def fake_get_session(self):
+        s = self.Session()
+        try:
+            yield s
+            s.commit()
+        except Exception:
+            s.rollback()
+            raise
+        finally:
+            s.close()
+
+    def _admin(self):
+        s = self.Session()
+        try:
+            return s.get(Usuario, self.admin_id)
+        finally:
+            s.close()
+
+    def _crear_producto(self, codigo: str, descripcion: str, stock: str = "10",
+                        activo: bool = True, precio_venta_c: int = 1000) -> int:
+        s = self.Session()
+        try:
+            p = Producto(
+                codigo_barras=codigo,
+                descripcion=descripcion,
+                unidad_medida="UN",
+                _precio_compra_c=500,
+                _precio_venta_c=precio_venta_c,
+                _stock_actual_m=int(Decimal(stock) * 1000),
+                _stock_minimo_m=1000,
+                activo=activo,
+                categoria_id=self.categoria_id,
+            )
+            s.add(p)
+            s.commit()
+            return p.id
+        finally:
+            s.close()
+
+    def _pos(self):
+        from ui.pos_widget import POSWidget
+        with patch("ui.pos_widget.SessionLocal", self.Session), \
+             patch("ui.pos_widget.get_session", self.fake_get_session):
+            return POSWidget(self._admin())
+
+    @staticmethod
+    def _buscar(pos, texto: str):
+        pos.input_barcode.setText(texto)
+        pos._on_barcode_text_edited(texto)
+        pos._timer_autocomplete.stop()
+        pos._buscar_sugerencias_autocompletado()
+
+    def _productos_en_modelo(self, pos):
+        return [
+            pos._completer_model.item(i).data(Qt.UserRole)
+            for i in range(pos._completer_model.rowCount())
+        ]
+
+
+class AutocompletadoPOSSQLTest(AutocompletadoPOSBaseTest):
+
+    def test_debounce_limite_20_solo_activos_y_stock_de_la_consulta(self):
+        activos_ids = []
+        for i in range(25):
+            activos_ids.append(self._crear_producto(
+                f"B{i:03d}", f"Buscar Producto {i:02d}",
+                stock="7" if i == 0 else "3",
+            ))
+        inactivo_id = self._crear_producto(
+            "INA001", "Buscar Inactivo", stock="99", activo=False
+        )
+        self._crear_producto("OTRO1", "Otro Producto", stock="5")
+
+        pos = self._pos()
+        try:
+            self.assertEqual(pos._completer_model.rowCount(), 0)
+            self.assertEqual(pos._timer_autocomplete.interval(), 300)
+            self.assertTrue(pos._timer_autocomplete.isSingleShot())
+
+            pos.input_barcode.setText("Buscar")
+            pos._on_barcode_text_edited("Buscar")
+            self.assertTrue(pos._timer_autocomplete.isActive())
+            self.assertEqual(pos._completer_model.rowCount(), 0)
+
+            QTest.qWait(350)
+            self.assertFalse(pos._timer_autocomplete.isActive())
+            self.assertEqual(pos._completer_model.rowCount(), 20)
+
+            productos = self._productos_en_modelo(pos)
+            ids = [p.id for p in productos]
+            self.assertEqual(len(ids), 20)
+            self.assertEqual(len(set(ids)), 20)
+            self.assertTrue(all(p.activo for p in productos))
+            self.assertNotIn(inactivo_id, ids)
+            self.assertTrue(all("buscar" in p.descripcion.lower() for p in productos))
+            self.assertTrue(set(ids).issubset(activos_ids))
+
+            primero = pos._completer_model.item(0).text()
+            self.assertIn("Buscar Producto 00", primero)
+            self.assertIn("Stock: 7 UN", primero)
+            self.assertIn("[B000]", primero)
+        finally:
+            pos.close()
+
+    def test_consulta_usa_sql_con_limit_y_el_stock_se_renueva(self):
+        prod_id = self._crear_producto("S001", "Coca Cola", stock="9")
+        pos = self._pos()
+        try:
+            consultas = []
+
+            def capturar(conn, cursor, statement, parameters, context, executemany):
+                if "from productos" in statement.lower():
+                    consultas.append(statement)
+
+            event.listen(self.engine, "before_cursor_execute", capturar)
+            try:
+                self._buscar(pos, "Coca")
+            finally:
+                event.remove(self.engine, "before_cursor_execute", capturar)
+
+            self.assertTrue(consultas)
+            self.assertTrue(any("limit" in sql.lower() for sql in consultas))
+            self.assertEqual(pos._completer_model.rowCount(), 1)
+            self.assertIn("Stock: 9 UN", pos._completer_model.item(0).text())
+
+            # Invalidar no debe recargar el catálogo completo en memoria.
+            consultas.clear()
+            event.listen(self.engine, "before_cursor_execute", capturar)
+            try:
+                pos._actualizar_autocompletado()
+            finally:
+                event.remove(self.engine, "before_cursor_execute", capturar)
+            self.assertEqual(pos._completer_model.rowCount(), 0)
+            self.assertEqual(consultas, [])
+
+            # Cambio externo de stock: la siguiente consulta devuelve el valor nuevo.
+            pos.session.commit()
+            s = self.Session()
+            try:
+                prod = s.get(Producto, prod_id)
+                prod.stock_actual = Decimal("4")
+                s.commit()
+            finally:
+                s.close()
+
+            self._buscar(pos, "Coca")
+            self.assertEqual(pos._completer_model.rowCount(), 1)
+            self.assertIn("Stock: 4 UN", pos._completer_model.item(0).text())
+
+            # actualizar() tampoco recarga productos: solo invalida sugerencias.
+            consultas.clear()
+            event.listen(self.engine, "before_cursor_execute", capturar)
+            try:
+                with patch("ui.pos_widget.get_session", self.fake_get_session):
+                    pos.actualizar()
+            finally:
+                event.remove(self.engine, "before_cursor_execute", capturar)
+            self.assertEqual(pos._completer_model.rowCount(), 0)
+            self.assertEqual(consultas, [])
+        finally:
+            pos.close()
+
+    def test_escaneo_exacto_es_independiente_del_autocompletado(self):
+        prod_id = self._crear_producto("123456", "Coca Cola", stock="10")
+
+        pos = self._pos()
+        try:
+            self.assertEqual(pos._completer_model.rowCount(), 0)
+            pos.input_barcode.setText("2*123456")
+            pos._agregar_por_barcode()
+
+            self.assertEqual(len(pos._items), 1)
+            self.assertEqual(pos._items[0]["producto"].id, prod_id)
+            self.assertEqual(pos._items[0]["cantidad"], Decimal("2"))
+            self.assertEqual(pos.input_barcode.text(), "")
+            self.assertEqual(pos._completer_model.rowCount(), 0)
+        finally:
+            pos.close()
+
+    def test_cantidad_en_autocompletado_y_activacion(self):
+        prod_id = self._crear_producto("123456", "Coca Cola", stock="10")
+        self._crear_producto("777777", "Otra Cosa", stock="10")
+
+        pos = self._pos()
+        try:
+            self._buscar(pos, "3*Coca")
+            self.assertEqual(pos._completer_model.rowCount(), 1)
+            index = pos._completer_model.index(0, 0)
+            pos._on_completer_item_activated(index)
+
+            self.assertEqual(len(pos._items), 1)
+            self.assertEqual(pos._items[0]["producto"].id, prod_id)
+            self.assertEqual(pos._items[0]["cantidad"], Decimal("3"))
+            QTest.qWait(20)
+            self.assertEqual(pos.input_barcode.text(), "")
+        finally:
+            pos.close()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
