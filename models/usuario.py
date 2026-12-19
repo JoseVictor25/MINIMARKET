@@ -23,7 +23,7 @@ class Usuario(Base):
 
     # Relaciones
     ventas = relationship("Venta", back_populates="usuario", foreign_keys="Venta.usuario_id")
-    compras = relationship("Compra", back_populates="usuario")
+    compras = relationship("Compra", back_populates="usuario", foreign_keys="Compra.usuario_id")
     ajustes = relationship("AjusteInventario", back_populates="usuario")
 
     # ── Helpers de Rol ────────────────────────────────────────────────────────

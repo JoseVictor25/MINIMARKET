@@ -72,6 +72,29 @@ _COLUMNAS_USUARIOS = (
 _COLUMNAS_SESIONES_CAJA = (
     ("observacion_cierre", "ALTER TABLE sesiones_caja ADD COLUMN observacion_cierre VARCHAR(300)"),
 )
+_COLUMNAS_COMPRAS = (
+    ("estado", "ALTER TABLE compras ADD COLUMN estado VARCHAR(20) NOT NULL DEFAULT 'completada'"),
+    ("motivo_anulacion", "ALTER TABLE compras ADD COLUMN motivo_anulacion VARCHAR(300)"),
+    ("fecha_anulacion", "ALTER TABLE compras ADD COLUMN fecha_anulacion DATETIME"),
+    ("anulado_por_id", "ALTER TABLE compras ADD COLUMN anulado_por_id INTEGER REFERENCES usuarios(id)"),
+)
+_INDICE_COMPRAS_FACTURA = "uq_compras_proveedor_factura"
+
+
+def _tabla_existe(conn, tabla: str) -> bool:
+    res = conn.execute(
+        text("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = :nombre"),
+        {"nombre": tabla},
+    ).first()
+    return res is not None
+
+
+def _indice_existe(conn, nombre: str) -> bool:
+    res = conn.execute(
+        text("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = :nombre"),
+        {"nombre": nombre},
+    ).first()
+    return res is not None
 
 
 def _columnas_tabla(conn, tabla: str) -> set[str]:
@@ -80,12 +103,27 @@ def _columnas_tabla(conn, tabla: str) -> set[str]:
 
 
 def _hay_migraciones_pendientes(conn) -> bool:
-    if any(col not in _columnas_tabla(conn, "ventas") for col, _ in _COLUMNAS_VENTAS):
+    if _tabla_existe(conn, "ventas") and any(
+        col not in _columnas_tabla(conn, "ventas") for col, _ in _COLUMNAS_VENTAS
+    ):
         return True
-    if any(col not in _columnas_tabla(conn, "usuarios") for col, _ in _COLUMNAS_USUARIOS):
+    if _tabla_existe(conn, "usuarios") and any(
+        col not in _columnas_tabla(conn, "usuarios") for col, _ in _COLUMNAS_USUARIOS
+    ):
         return True
-    if any(col not in _columnas_tabla(conn, "sesiones_caja") for col, _ in _COLUMNAS_SESIONES_CAJA):
+    if _tabla_existe(conn, "sesiones_caja") and any(
+        col not in _columnas_tabla(conn, "sesiones_caja")
+        for col, _ in _COLUMNAS_SESIONES_CAJA
+    ):
         return True
+    if _tabla_existe(conn, "compras"):
+        if any(
+            col not in _columnas_tabla(conn, "compras")
+            for col, _ in _COLUMNAS_COMPRAS
+        ):
+            return True
+        if not _indice_existe(conn, _INDICE_COMPRAS_FACTURA):
+            return True
     return False
 
 
@@ -94,15 +132,36 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
     """
     Aplica las migraciones de esquema de forma idempotente.
 
-    - Si no faltan columnas no hace nada (se puede ejecutar dos veces).
+    - Si no faltan columnas ni índices no hace nada (se puede ejecutar dos veces).
     - Si faltan, crea primero un respaldo consistente de la base.
     - No silencia errores: cualquier fallo se propaga al llamador.
     :returns: ruta del respaldo creado, o None si no hubo cambios.
     """
     with target_engine.connect() as conn:
         pendiente = _hay_migraciones_pendientes(conn)
-    if not pendiente:
-        return None
+        if not pendiente:
+            return None
+
+        # Antes de intentar crear el índice único, comprobar que no haya
+        # facturas repetidas por proveedor. No se modifican datos en silencio.
+        if (
+            _tabla_existe(conn, "compras")
+            and not _indice_existe(conn, _INDICE_COMPRAS_FACTURA)
+        ):
+            duplicados = conn.execute(text(
+                "SELECT proveedor_id, numero_factura, COUNT(*) FROM compras "
+                "GROUP BY proveedor_id, numero_factura HAVING COUNT(*) > 1 LIMIT 5"
+            )).fetchall()
+            if duplicados:
+                detalle = ", ".join(
+                    f"proveedor {row[0]} factura '{row[1]}' ({row[2]} veces)"
+                    for row in duplicados
+                )
+                raise RuntimeError(
+                    "No se puede crear el índice único de facturas por proveedor: "
+                    f"existen facturas duplicadas ({detalle}). Resuelva los "
+                    "duplicados antes de iniciar el sistema."
+                )
 
     if db_path is None:
         db_file = target_engine.url.database
@@ -121,20 +180,34 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
         respaldo = respaldar_base_de_datos(db_path, destino)
 
     with target_engine.begin() as conn:
-        columnas_ventas = _columnas_tabla(conn, "ventas")
-        for col, sql in _COLUMNAS_VENTAS:
-            if col not in columnas_ventas:
-                conn.execute(text(sql))
+        if _tabla_existe(conn, "ventas"):
+            columnas_ventas = _columnas_tabla(conn, "ventas")
+            for col, sql in _COLUMNAS_VENTAS:
+                if col not in columnas_ventas:
+                    conn.execute(text(sql))
 
-        columnas_usuarios = _columnas_tabla(conn, "usuarios")
-        for col, sql in _COLUMNAS_USUARIOS:
-            if col not in columnas_usuarios:
-                conn.execute(text(sql))
+        if _tabla_existe(conn, "usuarios"):
+            columnas_usuarios = _columnas_tabla(conn, "usuarios")
+            for col, sql in _COLUMNAS_USUARIOS:
+                if col not in columnas_usuarios:
+                    conn.execute(text(sql))
 
-        columnas_caja = _columnas_tabla(conn, "sesiones_caja")
-        for col, sql in _COLUMNAS_SESIONES_CAJA:
-            if col not in columnas_caja:
-                conn.execute(text(sql))
+        if _tabla_existe(conn, "sesiones_caja"):
+            columnas_caja = _columnas_tabla(conn, "sesiones_caja")
+            for col, sql in _COLUMNAS_SESIONES_CAJA:
+                if col not in columnas_caja:
+                    conn.execute(text(sql))
+
+        if _tabla_existe(conn, "compras"):
+            columnas_compras = _columnas_tabla(conn, "compras")
+            for col, sql in _COLUMNAS_COMPRAS:
+                if col not in columnas_compras:
+                    conn.execute(text(sql))
+            if not _indice_existe(conn, _INDICE_COMPRAS_FACTURA):
+                conn.execute(text(
+                    f"CREATE UNIQUE INDEX IF NOT EXISTS {_INDICE_COMPRAS_FACTURA} "
+                    "ON compras (proveedor_id, numero_factura)"
+                ))
 
     return respaldo
 

@@ -3,7 +3,7 @@ models/compra.py – Cabecera de compra y clase de asociación DetalleCompra.
 """
 from decimal import Decimal
 from datetime import datetime
-from sqlalchemy import ForeignKey, Integer, String, DateTime
+from sqlalchemy import ForeignKey, Index, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database import Base
 
@@ -45,18 +45,33 @@ class DetalleCompra(Base):
 
 class Compra(Base):
     __tablename__ = "compras"
+    __table_args__ = (
+        Index("uq_compras_proveedor_factura", "proveedor_id", "numero_factura", unique=True),
+    )
+
+    ESTADO_COMPLETADA = "completada"
+    ESTADO_ANULADA = "anulada"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     numero_factura: Mapped[str] = mapped_column(String(50), nullable=False)
     fecha: Mapped[datetime] = mapped_column(DateTime, nullable=False, default=datetime.now)
     observacion: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    estado: Mapped[str] = mapped_column(
+        String(20), nullable=False, default=ESTADO_COMPLETADA,
+    )
+
+    # Auditoría de anulación
+    motivo_anulacion: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    fecha_anulacion: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    anulado_por_id: Mapped[int | None] = mapped_column(ForeignKey("usuarios.id"), nullable=True)
 
     # FK
     usuario_id: Mapped[int] = mapped_column(ForeignKey("usuarios.id"), nullable=False)
     proveedor_id: Mapped[int] = mapped_column(ForeignKey("proveedores.id"), nullable=False)
 
     # Relaciones
-    usuario = relationship("Usuario", back_populates="compras")
+    usuario = relationship("Usuario", back_populates="compras", foreign_keys=[usuario_id])
+    anulado_por = relationship("Usuario", foreign_keys=[anulado_por_id])
     proveedor = relationship("Proveedor", back_populates="compras")
     detalles = relationship("DetalleCompra", back_populates="compra", cascade="all, delete-orphan")
 

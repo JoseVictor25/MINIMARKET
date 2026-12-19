@@ -17,7 +17,7 @@ from PyQt5.QtWidgets import (
     QHeaderView, QDialog, QFormLayout, QComboBox,
     QDoubleSpinBox, QMessageBox, QAbstractItemView,
     QFrame, QTextEdit, QSplitter, QDateEdit, QFileDialog,
-    QCompleter, QSizePolicy,
+    QCompleter, QSizePolicy, QInputDialog,
 )
 
 from database import SessionLocal
@@ -25,7 +25,11 @@ from models.compra import Compra, DetalleCompra
 from models.producto import Producto
 from models.proveedor import Proveedor
 from models.usuario import Usuario
-from services.compra_service import registrar_compra
+from services.compra_service import (
+    anular_compra,
+    PermisoDenegadoError,
+    registrar_compra,
+)
 from services.export_service import exportar_compras_excel, exportar_compras_pdf
 from config import CURRENCY, APP_NAME
 from ui.styles import PALETTE, BUTTON_METRICS, configurar_calendario_elegante, normalizar_botones, igualar_fila
@@ -549,11 +553,19 @@ class NuevaCompraDialog(QDialog):
             return
 
         prov = self.session.get(Proveedor, prov_id)
-        usuario = None
-        if self.usuario and hasattr(self.usuario, "id"):
-            usuario = self.session.get(Usuario, self.usuario.id)
+        if not self.usuario or not getattr(self.usuario, "id", None):
+            QMessageBox.warning(
+                self, "Usuario Requerido",
+                "Se requiere un usuario autenticado para registrar la compra.",
+            )
+            return
+        usuario = self.session.get(Usuario, self.usuario.id)
         if not usuario:
-            usuario = self.session.query(Usuario).first()
+            QMessageBox.warning(
+                self, "Usuario Requerido",
+                "El usuario autenticado no existe en la base de datos.",
+            )
+            return
 
         try:
             # Refrescar productos en la sesión activa
@@ -582,6 +594,9 @@ class NuevaCompraDialog(QDialog):
                 f"Se actualizó el stock y los precios de compra de los productos."
             )
             self.accept()
+        except ValueError as e:
+            self.session.rollback()
+            QMessageBox.warning(self, "Datos Inválidos", str(e))
         except Exception as e:
             self.session.rollback()
             QMessageBox.critical(self, "Error al Registrar Compra", f"No se pudo registrar la compra:\n{e}")
@@ -659,8 +674,29 @@ class DetalleCompraDialog(QDialog):
             f"<b>Proveedor:</b> <span style='color: #f1f5f9; font-weight: 600;'>{prov_nom}</span> &nbsp; (NIT: {prov_nit})<br>"
             f"<b>Registrado por:</b> <span style='color: #f1f5f9;'>{usuario_nom}</span>"
         )
+        estado_c = getattr(c, "estado", Compra.ESTADO_COMPLETADA)
+        color_estado = "#22c55e" if estado_c == Compra.ESTADO_COMPLETADA else "#ef4444"
+        info_html += (
+            f"&nbsp;&nbsp;|&nbsp;&nbsp;<b>Estado:</b> "
+            f"<span style='color:{color_estado}; font-weight:bold;'>{estado_c.upper()}</span>"
+        )
         if c.observacion:
             info_html += f"<br><b>Observación:</b> <i style='color: #cbd5e1;'>{c.observacion}</i>"
+        if estado_c == Compra.ESTADO_ANULADA:
+            anulador = None
+            try:
+                anulador = c.anulado_por.username if getattr(c, "anulado_por", None) else None
+            except Exception:
+                anulador = None
+            if not anulador:
+                anulador = f"ID {c.anulado_por_id}" if getattr(c, "anulado_por_id", None) else "administrador"
+            fecha_an = getattr(c, "fecha_anulacion", None)
+            cuando = fecha_an.strftime('%d/%m/%Y %H:%M') if fecha_an else "-"
+            info_html += (
+                f"<br><b>Anulada:</b> por {anulador} el {cuando}"
+            )
+            if getattr(c, "motivo_anulacion", None):
+                info_html += f" &nbsp;|&nbsp; <b>Motivo:</b> {c.motivo_anulacion}"
         info_html += "</div>"
 
         lbl_info = QLabel(info_html)
@@ -985,6 +1021,31 @@ class ComprasWidget(QWidget):
         self.btn_detalle.clicked.connect(self._ver_detalle)
         bot_bar.addWidget(self.btn_detalle)
 
+        self.btn_anular_compra = QPushButton("Anular compra")
+        self.btn_anular_compra.setToolTip("Anular compra y revertir stock")
+        self.btn_anular_compra.setObjectName("btn_danger")
+        self.btn_anular_compra.setFixedHeight(34)
+        self.btn_anular_compra.setCursor(Qt.PointingHandCursor)
+        self.btn_anular_compra.setStyleSheet("""
+            QPushButton#btn_danger {
+                background-color: rgba(239, 68, 68, 0.15);
+                color: #f87171;
+                border: 1.5px solid #ef4444;
+                border-radius: 6px;
+                padding: 0 16px;
+                font-weight: bold;
+                font-size: 13px;
+            }
+            QPushButton#btn_danger:hover {
+                background-color: #ef4444;
+                color: #ffffff;
+            }
+        """)
+        self.btn_anular_compra.clicked.connect(self._anular_compra)
+        bot_bar.addWidget(self.btn_anular_compra)
+        if not self.usuario.es_admin():
+            self.btn_anular_compra.hide()
+
         bot_bar.addStretch()
         self.lbl_conteo = QLabel("Mostrando 0 compras")
         self.lbl_conteo.setStyleSheet("color: #94a3b8; font-size: 12px; font-weight: 500;")
@@ -993,7 +1054,8 @@ class ComprasWidget(QWidget):
         normalizar_botones(self)
         igualar_fila(top_bar, self.btn_export_excel, self.btn_export_pdf,
                      self.btn_nueva, tipo="standard", max_ancho=180)
-        igualar_fila(bot_bar, self.btn_detalle, tipo="standard", max_ancho=180)
+        igualar_fila(bot_bar, self.btn_detalle, self.btn_anular_compra,
+                     tipo="standard", colores=("standard", "danger"), max_ancho=180)
 
         # Inicializar visibilidad de controles de filtro
         self._on_periodo_cambiado()
@@ -1091,8 +1153,14 @@ class ComprasWidget(QWidget):
 
         self._compras_filtradas = compras
 
-        # Actualizar Tarjetas KPI
-        total_monto = sum((c.total_bs for c in compras), Decimal("0.00"))
+        # Actualizar Tarjetas KPI (las compras anuladas no cuentan como inversión)
+        total_monto = sum(
+            (
+                c.total_bs for c in compras
+                if getattr(c, "estado", Compra.ESTADO_COMPLETADA) == Compra.ESTADO_COMPLETADA
+            ),
+            Decimal("0.00"),
+        )
         provs_unicos = len(set(c.proveedor_id for c in compras if c.proveedor_id))
         self.lbl_kpi_total.setText(f"{CURRENCY} {total_monto:,.2f}")
         self.lbl_kpi_cant.setText(f"{len(compras)} compras")
@@ -1130,7 +1198,12 @@ class ComprasWidget(QWidget):
             it_usr.setTextAlignment(Qt.AlignCenter)
             self.tabla.setItem(i, 5, it_usr)
 
-            self.tabla.setItem(i, 6, QTableWidgetItem(c.observacion or "-"))
+            obs_txt = c.observacion or "-"
+            if getattr(c, "estado", Compra.ESTADO_COMPLETADA) == Compra.ESTADO_ANULADA:
+                obs_txt = f"[ANULADA] {c.motivo_anulacion or ''}".strip()
+                if c.observacion:
+                    obs_txt += f" — {c.observacion}"
+            self.tabla.setItem(i, 6, QTableWidgetItem(obs_txt))
 
             btn_ver = QPushButton("👁 Ver")
             btn_ver.setCursor(Qt.PointingHandCursor)
@@ -1192,6 +1265,70 @@ class ComprasWidget(QWidget):
         if dlg.exec():
             self.actualizar()
             self.datos_actualizados.emit("compra")
+
+    def _anular_compra(self):
+        if not self.usuario.es_admin():
+            QMessageBox.warning(
+                self, "Permiso denegado",
+                "Solo un administrador puede anular compras.",
+            )
+            return
+
+        c = self._get_compra_seleccionada()
+        if not c:
+            QMessageBox.information(
+                self, "Seleccionar",
+                "Haga clic en una compra de la lista para anularla.",
+            )
+            return
+        if getattr(c, "estado", Compra.ESTADO_COMPLETADA) == Compra.ESTADO_ANULADA:
+            QMessageBox.information(self, "Info", "Esta compra ya está anulada.")
+            return
+
+        resp = QMessageBox.question(
+            self, "Anular compra",
+            f"¿Está seguro de anular la compra #{c.id} (factura {c.numero_factura}) "
+            f"por {CURRENCY} {c.total_bs:.2f}?\n\n"
+            "Se revertirá del stock la cantidad de todos los productos comprados.",
+            QMessageBox.Yes | QMessageBox.No,
+        )
+        if resp != QMessageBox.Yes:
+            return
+
+        motivo, ok = QInputDialog.getText(
+            self,
+            "Motivo de anulación",
+            f"Indique el motivo para anular la compra de la factura {c.numero_factura}:",
+        )
+        if not ok:
+            return
+        motivo = (motivo or "").strip()
+        if not motivo:
+            QMessageBox.warning(
+                self, "Motivo requerido",
+                "Debe indicar el motivo de la anulación.",
+            )
+            return
+
+        try:
+            anular_compra(self.session, c, self.usuario, motivo)
+            self.session.commit()
+            self.session.expire_all()
+            self._cargar_compras()
+            self.datos_actualizados.emit("compra")
+            QMessageBox.information(
+                self, "Éxito",
+                "La compra fue anulada y el stock fue revertido correctamente.",
+            )
+        except (PermisoDenegadoError, ValueError) as e:
+            self.session.rollback()
+            QMessageBox.warning(self, "No se pudo anular", str(e))
+        except Exception as e:
+            self.session.rollback()
+            QMessageBox.critical(
+                self, "Error",
+                f"No se pudo anular la compra:\n{e}",
+            )
 
     def _exportar_excel(self):
         if not self._compras_filtradas:
