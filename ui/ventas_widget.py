@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
     QLineEdit, QPushButton, QTableWidget, QTableWidgetItem,
     QHeaderView, QMessageBox, QAbstractItemView, QSplitter,
     QFrame, QDialog, QScrollArea, QComboBox, QDateEdit, QFileDialog,
-    QFormLayout, QSizePolicy,
+    QFormLayout, QSizePolicy, QInputDialog,
 )
 
 from database import SessionLocal
@@ -106,6 +106,20 @@ class DetalleVentaDialog(QDialog):
             )
             if getattr(v, "motivo_edicion", None):
                 audit_html += f"<br><b>Motivo:</b> {v.motivo_edicion}"
+
+        fecha_an = getattr(v, "fecha_anulacion", None)
+        if fecha_an or getattr(v, "motivo_anulacion", None):
+            anulador = None
+            try:
+                anulador = v.anulado_por.username if getattr(v, "anulado_por", None) else None
+            except Exception:
+                anulador = None
+            if not anulador:
+                anulador = f"ID {v.anulado_por_id}" if getattr(v, "anulado_por_id", None) else "administrador"
+            cuando = fecha_an.strftime('%d/%m/%Y %H:%M') if fecha_an else "-"
+            audit_html += f"<br><b>Anulada:</b> por {anulador} el {cuando}"
+            if getattr(v, "motivo_anulacion", None):
+                audit_html += f"<br><b>Motivo de anulación:</b> {v.motivo_anulacion}"
 
         info = (
             f"<b>Transacción:</b> #{v.numero_transaccion} &nbsp;&nbsp; "
@@ -861,6 +875,13 @@ class VentasWidget(QWidget):
         self.datos_actualizados.emit("venta")
 
     def _anular(self):
+        if not self.usuario.es_admin():
+            QMessageBox.warning(
+                self, "Permiso denegado",
+                "Solo un administrador puede anular ventas.",
+            )
+            return
+
         v = self._get_venta_seleccionada()
         if not v:
             QMessageBox.information(self, "Seleccionar", "Haga clic en una venta para anularla.")
@@ -868,6 +889,14 @@ class VentasWidget(QWidget):
         if v.estado == Venta.ESTADO_ANULADA:
             QMessageBox.information(self, "Info", "Esta venta ya está anulada.")
             return
+        if v.sesion_caja_id:
+            sesion_caja = self.session.get(SesionCaja, v.sesion_caja_id)
+            if sesion_caja is None or sesion_caja.estado != SesionCaja.ESTADO_ABIERTA:
+                QMessageBox.warning(
+                    self, "Venta bloqueada",
+                    "No se puede anular una venta cuya caja ya fue cerrada.",
+                )
+                return
 
         resp = QMessageBox.question(
             self, "Anular venta",
@@ -878,13 +907,31 @@ class VentasWidget(QWidget):
         if resp != QMessageBox.Yes:
             return
 
+        motivo, ok = QInputDialog.getText(
+            self,
+            "Motivo de anulación",
+            f"Indique el motivo para anular la venta #{v.numero_transaccion}:",
+        )
+        if not ok:
+            return
+        motivo = (motivo or "").strip()
+        if not motivo:
+            QMessageBox.warning(
+                self, "Motivo requerido",
+                "Debe indicar el motivo de la anulación.",
+            )
+            return
+
         try:
-            anular_venta(self.session, v)
+            anular_venta(self.session, v, self.usuario, motivo)
             self.session.commit()
             self.session.expire_all()
             self._cargar_ventas()
             self.datos_actualizados.emit("anulacion")
             QMessageBox.information(self, "Éxito", "La venta fue anulada y el stock fue revertido correctamente.")
+        except (PermisoDenegadoError, VentaNoEditableError, ValueError) as e:
+            self.session.rollback()
+            QMessageBox.warning(self, "No se pudo anular", str(e))
         except Exception as e:
             self.session.rollback()
             QMessageBox.critical(self, "Error", f"No se pudo anular la venta:\n{e}")

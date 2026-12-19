@@ -6,6 +6,7 @@ database.py – Motor SQLite + SQLAlchemy.
 - init_db() crea las tablas si no existen y siembra datos iniciales.
 """
 from contextlib import contextmanager
+from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
@@ -51,51 +52,99 @@ class Base(DeclarativeBase):
 
 
 # ── Inicialización ────────────────────────────────────────────────────────────
+# Columnas que deben existir en bases creadas con versiones anteriores.
+_COLUMNAS_VENTAS = (
+    ("sesion_caja_id", "ALTER TABLE ventas ADD COLUMN sesion_caja_id INTEGER REFERENCES sesiones_caja(id)"),
+    ("qr_confirmado", "ALTER TABLE ventas ADD COLUMN qr_confirmado BOOLEAN DEFAULT 0"),
+    ("referencia_pago", "ALTER TABLE ventas ADD COLUMN referencia_pago VARCHAR(100)"),
+    ("comprobante_pago", "ALTER TABLE ventas ADD COLUMN comprobante_pago VARCHAR(500)"),
+    ("metodo_pago_original", "ALTER TABLE ventas ADD COLUMN metodo_pago_original VARCHAR(30)"),
+    ("motivo_edicion", "ALTER TABLE ventas ADD COLUMN motivo_edicion VARCHAR(300)"),
+    ("fecha_edicion", "ALTER TABLE ventas ADD COLUMN fecha_edicion DATETIME"),
+    ("editado_por_id", "ALTER TABLE ventas ADD COLUMN editado_por_id INTEGER REFERENCES usuarios(id)"),
+    ("motivo_anulacion", "ALTER TABLE ventas ADD COLUMN motivo_anulacion VARCHAR(300)"),
+    ("fecha_anulacion", "ALTER TABLE ventas ADD COLUMN fecha_anulacion DATETIME"),
+    ("anulado_por_id", "ALTER TABLE ventas ADD COLUMN anulado_por_id INTEGER REFERENCES usuarios(id)"),
+)
+_COLUMNAS_USUARIOS = (
+    ("qr_imagen", "ALTER TABLE usuarios ADD COLUMN qr_imagen VARCHAR(500)"),
+)
+_COLUMNAS_SESIONES_CAJA = (
+    ("observacion_cierre", "ALTER TABLE sesiones_caja ADD COLUMN observacion_cierre VARCHAR(300)"),
+)
+
+
+def _columnas_tabla(conn, tabla: str) -> set[str]:
+    res = conn.execute(text(f"PRAGMA table_info({tabla})")).fetchall()
+    return {row[1] for row in res}
+
+
+def _hay_migraciones_pendientes(conn) -> bool:
+    if any(col not in _columnas_tabla(conn, "ventas") for col, _ in _COLUMNAS_VENTAS):
+        return True
+    if any(col not in _columnas_tabla(conn, "usuarios") for col, _ in _COLUMNAS_USUARIOS):
+        return True
+    if any(col not in _columnas_tabla(conn, "sesiones_caja") for col, _ in _COLUMNAS_SESIONES_CAJA):
+        return True
+    return False
+
+
+def _migrar_esquema(target_engine, db_path: Path | None = None,
+                    backup_dir: Path | None = None) -> Path | None:
+    """
+    Aplica las migraciones de esquema de forma idempotente.
+
+    - Si no faltan columnas no hace nada (se puede ejecutar dos veces).
+    - Si faltan, crea primero un respaldo consistente de la base.
+    - No silencia errores: cualquier fallo se propaga al llamador.
+    :returns: ruta del respaldo creado, o None si no hubo cambios.
+    """
+    with target_engine.connect() as conn:
+        pendiente = _hay_migraciones_pendientes(conn)
+    if not pendiente:
+        return None
+
+    if db_path is None:
+        db_file = target_engine.url.database
+        db_path = (
+            Path(db_file)
+            if db_file and db_file != ":memory:"
+            else None
+        )
+
+    respaldo = None
+    if db_path is not None and db_path.exists():
+        from config import BACKUPS_DIR
+        from services.ticket_service import respaldar_base_de_datos
+
+        destino = Path(backup_dir) if backup_dir is not None else Path(BACKUPS_DIR)
+        respaldo = respaldar_base_de_datos(db_path, destino)
+
+    with target_engine.begin() as conn:
+        columnas_ventas = _columnas_tabla(conn, "ventas")
+        for col, sql in _COLUMNAS_VENTAS:
+            if col not in columnas_ventas:
+                conn.execute(text(sql))
+
+        columnas_usuarios = _columnas_tabla(conn, "usuarios")
+        for col, sql in _COLUMNAS_USUARIOS:
+            if col not in columnas_usuarios:
+                conn.execute(text(sql))
+
+        columnas_caja = _columnas_tabla(conn, "sesiones_caja")
+        for col, sql in _COLUMNAS_SESIONES_CAJA:
+            if col not in columnas_caja:
+                conn.execute(text(sql))
+
+    return respaldo
+
+
 def init_db():
     """Crea todas las tablas y siembra datos iniciales si la BD está vacía."""
     import models  # noqa: importación necesaria para registrar los modelos
 
     Base.metadata.create_all(engine)
-
-    # Migración segura para columnas nuevas en SQLite
-    try:
-        with engine.connect() as conn:
-            # Columnas nuevas en ventas
-            res = conn.execute(text("PRAGMA table_info(ventas)")).fetchall()
-            columnas = [row[1] for row in res]
-            if "sesion_caja_id" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN sesion_caja_id INTEGER REFERENCES sesiones_caja(id)"))
-            if "qr_confirmado" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN qr_confirmado BOOLEAN DEFAULT 0"))
-            if "referencia_pago" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN referencia_pago VARCHAR(100)"))
-            if "comprobante_pago" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN comprobante_pago VARCHAR(500)"))
-            if "metodo_pago_original" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN metodo_pago_original VARCHAR(30)"))
-            if "motivo_edicion" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN motivo_edicion VARCHAR(300)"))
-            if "fecha_edicion" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN fecha_edicion DATETIME"))
-            if "editado_por_id" not in columnas:
-                conn.execute(text("ALTER TABLE ventas ADD COLUMN editado_por_id INTEGER REFERENCES usuarios(id)"))
-
-            # Columnas nuevas en usuarios
-            res_u = conn.execute(text("PRAGMA table_info(usuarios)")).fetchall()
-            columnas_u = [row[1] for row in res_u]
-            if "qr_imagen" not in columnas_u:
-                conn.execute(text("ALTER TABLE usuarios ADD COLUMN qr_imagen VARCHAR(500)"))
-
-            # Columnas nuevas en sesiones de caja
-            res_c = conn.execute(text("PRAGMA table_info(sesiones_caja)")).fetchall()
-            columnas_c = [row[1] for row in res_c]
-            if "observacion_cierre" not in columnas_c:
-                conn.execute(text("ALTER TABLE sesiones_caja ADD COLUMN observacion_cierre VARCHAR(300)"))
-
-            conn.commit()
-    except Exception:
-        pass
-
+    _migrar_esquema(engine)
     _seed(SessionLocal())
 
 

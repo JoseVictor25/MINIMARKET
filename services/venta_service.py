@@ -224,14 +224,50 @@ def cambiar_metodo_pago(
 def anular_venta(
     session: Session,
     venta: Venta,
-    motivo: str = "Sin motivo especificado",
+    usuario: "Usuario",
+    motivo: str,
 ) -> Venta:
     """
-    Anula una venta y revierte el stock de todos los productos.
-    Solo se pueden anular ventas con estado 'completada'.
+    Anula una venta, revierte el stock y registra la auditoría.
+
+    Reglas de negocio:
+      - Solo un administrador puede anular ventas.
+      - El motivo es obligatorio.
+      - Solo se pueden anular ventas con estado 'completada'.
+      - No se puede anular una venta cuya caja ya fue cerrada.
+      - Se conserva la observación original; el motivo, quién y cuándo se
+        anuló quedan en columnas de auditoría separadas.
+
+    :raises PermisoDenegadoError: Si el usuario no es administrador.
+    :raises VentaNoEditableError: Si la venta es de una caja cerrada.
+    :raises ValueError: Si no se indicó motivo o el estado no permite anular.
     """
+    if usuario is None or not usuario.es_admin():
+        raise PermisoDenegadoError(
+            "Solo un administrador puede anular ventas."
+        )
+
+    if venta is None:
+        raise VentaNoEditableError("No se indicó la venta a anular.")
+
+    motivo_limpio = (motivo or "").strip()
+    if not motivo_limpio:
+        raise ValueError("Debe indicar el motivo de la anulación.")
+
     if venta.estado != Venta.ESTADO_COMPLETADA:
         raise ValueError(f"No se puede anular una venta con estado '{venta.estado}'.")
+
+    # Bloquear ventas cuya sesión de caja ya fue cerrada.
+    if venta.sesion_caja_id:
+        sesion_caja = session.get(SesionCaja, venta.sesion_caja_id)
+        if sesion_caja is None:
+            raise VentaNoEditableError(
+                "La venta está vinculada a una sesión de caja que ya no existe."
+            )
+        if sesion_caja.estado != SesionCaja.ESTADO_ABIERTA:
+            raise VentaNoEditableError(
+                "No se puede anular una venta de una caja cerrada."
+            )
 
     # Revertir stock
     for detalle in venta.detalles:
@@ -239,6 +275,9 @@ def anular_venta(
         if prod:
             prod.stock_actual = prod.stock_actual + detalle.cantidad
 
-    venta.estado     = Venta.ESTADO_ANULADA
-    venta.observacion = f"[ANULADA] {motivo}"
+    venta.estado = Venta.ESTADO_ANULADA
+    venta.motivo_anulacion = motivo_limpio
+    venta.fecha_anulacion = datetime.now()
+    venta.anulado_por_id = usuario.id
+    # La observación original (por ejemplo el detalle de pago mixto) se conserva.
     return venta
