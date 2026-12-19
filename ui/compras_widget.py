@@ -770,7 +770,6 @@ class ComprasWidget(QWidget):
         self.session = SessionLocal()
         self._compras_filtradas: list[Compra] = []
         self._build_ui()
-        self._cargar_compras()
 
     def actualizar(self):
         """Refresca el historial de compras conservando los filtros actuales."""
@@ -915,6 +914,8 @@ class ComprasWidget(QWidget):
             "Por Mes",
             "Por Año",
         ])
+        # Punto 7: Compras abre en "Por Mes" con el mes actual.
+        self.combo_periodo.setCurrentText("Por Mes")
         self.combo_periodo.currentIndexChanged.connect(self._on_periodo_cambiado)
         periodo_lay.addWidget(self.combo_periodo)
 

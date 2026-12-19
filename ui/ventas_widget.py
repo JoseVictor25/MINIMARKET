@@ -296,7 +296,6 @@ class VentasWidget(QWidget):
         self.session = SessionLocal()
         self._ventas_filtradas: list[Venta] = []
         self._build_ui()
-        self._cargar_ventas()
 
     def actualizar(self):
         """Refresca el historial conservando los filtros y la búsqueda actuales."""
@@ -399,6 +398,8 @@ class VentasWidget(QWidget):
             "Por Mes",
             "Por Año",
         ])
+        # Punto 7: Ventas abre en el período "Hoy" por defecto.
+        self.combo_periodo.setCurrentText("Hoy")
         self.combo_periodo.currentIndexChanged.connect(self._on_periodo_cambiado)
         filter_lay.addWidget(self.combo_periodo)
 

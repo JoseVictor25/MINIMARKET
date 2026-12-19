@@ -415,7 +415,9 @@ class HistorialVentasTest(TempDBTestCase):
         with patch("ui.ventas_widget.SessionLocal", self.Session):
             widget = VentasWidget(self.user)
 
-        self.assertEqual(widget.combo_periodo.currentIndex(), 0)  # Todos los registros
+        self.assertEqual(widget.combo_periodo.currentText(), "Hoy")
+        widget.combo_periodo.setCurrentIndex(0)  # Todos los registros
+        self.assertEqual(widget.combo_periodo.currentIndex(), 0)
         self.assertEqual(widget.tabla.rowCount(), 0)
 
         self._nueva_venta_externa()
