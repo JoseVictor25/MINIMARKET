@@ -91,6 +91,10 @@ _COLUMNAS_DETALLE_COMPRAS = (
     ("unidades_por_presentacion", "ALTER TABLE detalle_compras ADD COLUMN unidades_por_presentacion INTEGER NOT NULL DEFAULT 1"),
     ("total_linea_c", "ALTER TABLE detalle_compras ADD COLUMN total_linea_c INTEGER"),
 )
+_COLUMNAS_DETALLE_VENTAS = (
+    ("costo_unitario_c", "ALTER TABLE detalle_ventas ADD COLUMN costo_unitario_c INTEGER"),
+    ("costo_aproximado", "ALTER TABLE detalle_ventas ADD COLUMN costo_aproximado BOOLEAN NOT NULL DEFAULT 0"),
+)
 _SQL_TABLA_PRESENTACIONES = """
     CREATE TABLE IF NOT EXISTS presentaciones (
         id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
@@ -105,9 +109,12 @@ _SQL_TABLA_PRESENTACIONES = """
 def _estadisticas_migracion_vacias() -> dict[str, int]:
     """Contadores de filas afectadas por la migración (para pruebas y reporte)."""
     return {
+        "productos_costo_promedio_inicializado": 0,
         "productos_con_presentacion_unidad": 0,
         "detalles_compra_migrados": 0,
         "compras_afectadas": 0,
+        "detalles_venta_migrados": 0,
+        "ventas_afectadas_costo": 0,
     }
 
 # Índices de rendimiento (punto 6). Se crean con IF NOT EXISTS para que
@@ -197,6 +204,16 @@ def _hay_migraciones_pendientes(conn) -> bool:
         for col, _ in _COLUMNAS_DETALLE_COMPRAS
     ):
         return True
+    if _tabla_existe(conn, "detalle_ventas"):
+        if any(
+            col not in _columnas_tabla(conn, "detalle_ventas")
+            for col, _ in _COLUMNAS_DETALLE_VENTAS
+        ):
+            return True
+        if conn.execute(text(
+            "SELECT 1 FROM detalle_ventas WHERE costo_unitario_c IS NULL LIMIT 1"
+        )).first() is not None:
+            return True
     if _indices_rendimiento_faltantes(conn):
         return True
     return False
@@ -297,10 +314,19 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
             for col, sql in _COLUMNAS_PRODUCTOS:
                 if col not in columnas_productos:
                     conn.execute(text(sql))
+            if "costo_promedio_c" in columnas_productos:
+                pendientes = conn.execute(text(
+                    "SELECT COUNT(*) FROM productos WHERE costo_promedio_c IS NULL"
+                )).scalar()
+            else:
+                pendientes = conn.execute(text(
+                    "SELECT COUNT(*) FROM productos"
+                )).scalar()
             conn.execute(text(
                 "UPDATE productos SET costo_promedio_c = COALESCE(precio_compra_c, 0) "
                 "WHERE costo_promedio_c IS NULL"
             ))
+            conteo["productos_costo_promedio_inicializado"] = int(pendientes or 0)
 
         # Presentaciones: cada producto existente recibe "Unidad" (factor 1).
         if _tabla_existe(conn, "productos"):
@@ -369,6 +395,40 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
                     )
             conteo["detalles_compra_migrados"] = len(filas)
             conteo["compras_afectadas"] = len(compras_afectadas)
+
+        # Ventas anteriores: se rellena su costo con el costo actual del
+        # producto (promedio ponderado vigente) y se marcan como aproximadas.
+        if _tabla_existe(conn, "detalle_ventas"):
+            columnas_detalle_ventas = _columnas_tabla(conn, "detalle_ventas")
+            for col, sql in _COLUMNAS_DETALLE_VENTAS:
+                if col not in columnas_detalle_ventas:
+                    conn.execute(text(sql))
+
+            pendientes_venta = conn.execute(text(
+                "SELECT id, venta_id FROM detalle_ventas "
+                "WHERE costo_unitario_c IS NULL"
+            )).fetchall()
+            if pendientes_venta:
+                if _tabla_existe(conn, "productos"):
+                    conn.execute(text(
+                        "UPDATE detalle_ventas "
+                        "SET costo_unitario_c = COALESCE(("
+                        "    SELECT COALESCE(p.costo_promedio_c, p.precio_compra_c, 0) "
+                        "    FROM productos p WHERE p.id = detalle_ventas.producto_id"
+                        "), 0), "
+                        "costo_aproximado = 1 "
+                        "WHERE costo_unitario_c IS NULL"
+                    ))
+                else:
+                    conn.execute(text(
+                        "UPDATE detalle_ventas SET costo_unitario_c = 0, "
+                        "costo_aproximado = 1 WHERE costo_unitario_c IS NULL"
+                    ))
+            conteo["detalles_venta_migrados"] = len(pendientes_venta)
+            conteo["ventas_afectadas_costo"] = len({
+                int(venta_id) for _detalle_id, venta_id in pendientes_venta
+                if venta_id is not None
+            })
 
         for nombre, tabla, columnas in _indices_rendimiento_faltantes(conn):
             conn.execute(text(

@@ -4,7 +4,7 @@ models/venta.py – Cabecera de venta y clase de asociación DetalleVenta.
 Los totales son propiedades derivadas calculadas desde los detalles.
 El precio_unitario_bs en DetalleVenta preserva el precio histórico.
 """
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -26,6 +26,15 @@ class DetalleVenta(Base):
     _cantidad_m: Mapped[int] = mapped_column("cantidad_m", Integer, nullable=False)
     # Precio unitario histórico en centavos
     _precio_unitario_c: Mapped[int] = mapped_column("precio_unitario_c", Integer, nullable=False)
+    # Costo promedio ponderado del producto al momento de la venta (centavos).
+    # Es histórico: no cambia aunque el producto se compre después a otro precio.
+    _costo_unitario_c: Mapped[int | None] = mapped_column(
+        "costo_unitario_c", Integer, nullable=True
+    )
+    # True solo en ventas anteriores a la Fase 3 rellenadas con el costo actual.
+    costo_aproximado: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False
+    )
 
     # Relaciones
     venta = relationship("Venta", back_populates="detalles")
@@ -46,6 +55,28 @@ class DetalleVenta(Base):
     @precio_unitario_bs.setter
     def precio_unitario_bs(self, valor):
         self._precio_unitario_c = int(Decimal(str(valor)) * 100)
+
+    @property
+    def costo_unitario_bs(self) -> Decimal | None:
+        """Costo por unidad al momento de la venta (None si no se registró)."""
+        if self._costo_unitario_c is None:
+            return None
+        return Decimal(self._costo_unitario_c) / 100
+
+    @costo_unitario_bs.setter
+    def costo_unitario_bs(self, valor):
+        numero = Decimal(str(valor))
+        self._costo_unitario_c = int(
+            (numero * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+
+    @property
+    def costo_total_bs(self) -> Decimal | None:
+        """Costo histórico de la línea (cantidad × costo unitario)."""
+        costo = self.costo_unitario_bs
+        if costo is None:
+            return None
+        return self.cantidad * costo
 
     @property
     def subtotal_bs(self) -> Decimal:

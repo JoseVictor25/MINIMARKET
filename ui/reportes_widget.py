@@ -482,7 +482,10 @@ class ReportesWidget(QWidget):
             self.lbl_kpi_ventas_sub.setText(f"en {metricas['cant_transacciones']} ventas completadas")
 
             self.lbl_kpi_ganancia_val.setText(f"{CURRENCY} {metricas['ganancia_estimada']:.2f}")
-            self.lbl_kpi_ganancia_sub.setText(f"Margen bruto: {metricas['margen_porcentaje']:.1f}%")
+            sub_ganancia = f"Margen bruto: {metricas['margen_porcentaje']:.1f}%"
+            if metricas.get("costos_aproximados"):
+                sub_ganancia += " · incluye costos aprox."
+            self.lbl_kpi_ganancia_sub.setText(sub_ganancia)
 
             self.lbl_kpi_ticket_val.setText(f"{CURRENCY} {metricas['ticket_promedio']:.2f}")
             self.lbl_kpi_ticket_sub.setText("Promedio por cliente")

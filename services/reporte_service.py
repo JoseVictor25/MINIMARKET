@@ -53,6 +53,11 @@ def _cantidad_desde_entero(valor: int | None) -> Decimal:
     return Decimal(int(valor or 0)) / _DENOMINADOR_CANTIDADES
 
 
+def _costo_unitario_expr():
+    """Costo histórico de la línea; si falta, usa el costo actual como respaldo."""
+    return func.coalesce(DetalleVenta._costo_unitario_c, Producto._precio_compra_c, 0)
+
+
 def _query_ventas_completadas(
     session: Session,
     fecha_inicio: datetime,
@@ -79,7 +84,7 @@ def obtener_metricas_generales(
     usuario_id: int | None = None,
 ) -> dict:
     """Calcula las métricas e indicadores clave de rendimiento (KPIs) en el período."""
-    total_num, costo_num, unidades_m, cant_transacciones = (
+    total_num, costo_num, unidades_m, cant_transacciones, costo_aprox = (
         _query_ventas_completadas(
             session,
             fecha_inicio,
@@ -91,14 +96,12 @@ def obtener_metricas_generales(
                     0,
                 ),
                 func.coalesce(
-                    func.sum(
-                        DetalleVenta._cantidad_m
-                        * func.coalesce(Producto._precio_compra_c, 0)
-                    ),
+                    func.sum(DetalleVenta._cantidad_m * _costo_unitario_expr()),
                     0,
                 ),
                 func.coalesce(func.sum(DetalleVenta._cantidad_m), 0),
                 func.count(func.distinct(Venta.id)),
+                func.coalesce(func.max(DetalleVenta.costo_aproximado), 0),
             ],
         )
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
@@ -123,6 +126,7 @@ def obtener_metricas_generales(
         "cant_transacciones": cant_transacciones,
         "unidades_vendidas": unidades_vendidas,
         "ticket_promedio": ticket_promedio,
+        "costos_aproximados": bool(costo_aprox),
     }
 
 
@@ -180,9 +184,7 @@ def obtener_top_productos(
 ) -> list[dict]:
     """Retorna los productos con mayor recaudación y unidades vendidas en el período."""
     total_expr = func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c)
-    costo_expr = func.sum(
-        DetalleVenta._cantidad_m * func.coalesce(Producto._precio_compra_c, 0)
-    )
+    costo_expr = func.sum(DetalleVenta._cantidad_m * _costo_unitario_expr())
 
     filas = (
         _query_ventas_completadas(
@@ -198,6 +200,7 @@ def obtener_top_productos(
                 func.sum(DetalleVenta._cantidad_m),
                 total_expr,
                 costo_expr,
+                func.coalesce(func.max(DetalleVenta.costo_aproximado), 0),
             ],
         )
         .join(DetalleVenta, DetalleVenta.venta_id == Venta.id)
@@ -215,7 +218,10 @@ def obtener_top_productos(
     )
 
     resultado = []
-    for pid, codigo, descripcion, categoria, cant_m, total_num, costo_num in filas:
+    for (
+        pid, codigo, descripcion, categoria, cant_m, total_num, costo_num,
+        costo_aprox,
+    ) in filas:
         total = _monto_desde_entero(total_num)
         costo = _monto_desde_entero(costo_num)
         resultado.append({
@@ -227,6 +233,7 @@ def obtener_top_productos(
             "total": total,
             "costo": costo,
             "ganancia": total - costo,
+            "costo_aproximado": bool(costo_aprox),
         })
     return resultado
 
@@ -469,6 +476,10 @@ def generar_reporte_pdf(
     elements.append(Spacer(1, 6 * mm))
 
     # ── Bloque de Indicadores Clave (KPIs) ───────────────────────────────────
+    nota_aprox = (
+        "<br/><font size=6 color='#b45309'>Incluye costos aproximados de ventas anteriores</font>"
+        if metricas.get("costos_aproximados") else ""
+    )
     kpi_data = [
         [
             Paragraph("<b>TOTAL FACTURADO</b>", cell_bold),
@@ -478,7 +489,7 @@ def generar_reporte_pdf(
         ],
         [
             Paragraph(f"<font size=13 color='#15803d'><b>{CURRENCY} {metricas['total_ventas']:.2f}</b></font>", cell_norm),
-            Paragraph(f"<font size=13 color='#2563eb'><b>{CURRENCY} {metricas['ganancia_estimada']:.2f}</b></font><br/><font size=7 color='#64748b'>Margen: {metricas['margen_porcentaje']:.1f}%</font>", cell_norm),
+            Paragraph(f"<font size=13 color='#2563eb'><b>{CURRENCY} {metricas['ganancia_estimada']:.2f}</b></font><br/><font size=7 color='#64748b'>Margen: {metricas['margen_porcentaje']:.1f}%</font>{nota_aprox}", cell_norm),
             Paragraph(f"<font size=13 color='#0f172a'><b>{CURRENCY} {metricas['ticket_promedio']:.2f}</b></font>", cell_norm),
             Paragraph(f"<font size=13 color='#0f172a'><b>{metricas['cant_transacciones']} ventas</b></font><br/><font size=7 color='#64748b'>{metricas['unidades_vendidas']:.0f} unidades</font>", cell_norm),
         ],

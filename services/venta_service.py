@@ -186,6 +186,9 @@ def registrar_venta(
         detalle = DetalleVenta(venta_id=venta.id, producto_id=prod.id)
         detalle.cantidad          = cant
         detalle.precio_unitario_bs = prod.precio_venta_bs
+        # Costo histórico: promedio ponderado vigente al momento de vender.
+        detalle.costo_unitario_bs = prod.costo_promedio_bs
+        detalle.costo_aproximado = False
         session.add(detalle)
 
     return venta

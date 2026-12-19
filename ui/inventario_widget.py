@@ -102,7 +102,12 @@ def _calcular_ranking_ganancias_sql(session):
                 DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c
             ).label("ingreso_x"),
             func.sum(
-                DetalleVenta._cantidad_m * Producto._precio_compra_c
+                DetalleVenta._cantidad_m
+                * func.coalesce(
+                    DetalleVenta._costo_unitario_c,
+                    Producto._precio_compra_c,
+                    0,
+                )
             ).label("costo_x"),
         )
         .join(Venta, Venta.id == DetalleVenta.venta_id)

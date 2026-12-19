@@ -278,9 +278,12 @@ class MigracionPresentacionesTest(unittest.TestCase):
                 con.close()
 
             self.assertEqual(stats, {
+                "productos_costo_promedio_inicializado": 2,
                 "productos_con_presentacion_unidad": 2,
                 "detalles_compra_migrados": 2,
                 "compras_afectadas": 1,
+                "detalles_venta_migrados": 0,
+                "ventas_afectadas_costo": 0,
             })
 
             # Segunda ejecución: no cambia nada ni crea otro respaldo.
@@ -291,9 +294,12 @@ class MigracionPresentacionesTest(unittest.TestCase):
             )
             self.assertIsNone(segundo)
             self.assertEqual(stats2, {
+                "productos_costo_promedio_inicializado": 0,
                 "productos_con_presentacion_unidad": 0,
                 "detalles_compra_migrados": 0,
                 "compras_afectadas": 0,
+                "detalles_venta_migrados": 0,
+                "ventas_afectadas_costo": 0,
             })
             self.assertEqual(list(self.backups.iterdir()), respaldos_antes)
 
