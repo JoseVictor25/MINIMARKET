@@ -100,14 +100,15 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
                 [(self.p1_id, 2000, 1000)],
                 sesion_caja_id=self.caja_id,
             )
-            # V3: mixto con observación válida (QR 5.50 + Efectivo 4.50).
+            # V3: mixto con montos estructurados (QR 5.50 + Efectivo 4.50).
             self._crear_venta(
                 s, 1003, self.dia2, self.u1_id, "mixto",
                 [(self.p2_id, 1000, 1000)],
                 observacion="Pago Mixto: QR Bs 5.50 + Efectivo Bs 4.50",
+                monto_qr_bs=Decimal("5.50"), monto_efectivo_bs=Decimal("4.50"),
                 sesion_caja_id=self.caja_id,
             )
-            # V4: mixto sin desglose legible -> todo a efectivo.
+            # V4: mixto sin montos estructurados -> todo a efectivo.
             self._crear_venta(
                 s, 1004, datetime(2026, 3, 11, 16, 0), self.u2_id, "mixto",
                 [(self.p1_id, 500, 1000)],
@@ -146,7 +147,8 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
     @staticmethod
     def _crear_venta(session, numero, fecha, usuario_id, metodo, detalles,
                      observacion=None, estado=Venta.ESTADO_COMPLETADA,
-                     sesion_caja_id=None):
+                     sesion_caja_id=None, monto_qr_bs=None,
+                     monto_efectivo_bs=None):
         venta = Venta(
             numero_transaccion=numero,
             fecha=fecha,
@@ -157,6 +159,10 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             usuario_id=usuario_id,
             sesion_caja_id=sesion_caja_id,
         )
+        if monto_qr_bs is not None:
+            venta.monto_qr_bs = monto_qr_bs
+        if monto_efectivo_bs is not None:
+            venta.monto_efectivo_bs = monto_efectivo_bs
         session.add(venta)
         session.flush()
         for producto_id, cantidad_m, precio_c in detalles:

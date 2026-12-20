@@ -3,9 +3,8 @@ services/caja_service.py – Lógica de negocio para Control de Caja (Apertura, 
 """
 from __future__ import annotations
 
-import re
 from datetime import datetime
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -188,30 +187,25 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
     filas_mixtas = (
         session.query(
             Venta.id,
-            Venta.observacion,
+            Venta._monto_qr_c,
+            Venta._monto_efectivo_c,
             expresion_total_ventas_centavos(),
         )
         .select_from(Venta)
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
         .filter(*filtro, func.lower(Venta.metodo_pago) == "mixto")
-        .group_by(Venta.id, Venta.observacion)
+        .group_by(Venta.id, Venta._monto_qr_c, Venta._monto_efectivo_c)
         .all()
     )
 
-    for _venta_id, observacion, total_num in filas_mixtas:
+    for _venta_id, qr_c, efectivo_c, total_num in filas_mixtas:
         subtotal = Decimal(int(total_num or 0)) / Decimal(100)
-        obs = observacion or ""
-        # Desglosar observación: Pago Mixto: QR Bs XX.XX + Efectivo Bs YY.YY
-        match = re.search(r"QR Bs\s*([\d\.]+)\s*\+\s*Efectivo Bs\s*([\d\.]+)", obs, re.IGNORECASE)
-        if match:
-            try:
-                q_val = Decimal(match.group(1))
-                e_val = Decimal(match.group(2))
-                ventas_qr += q_val
-                ventas_efectivo += e_val
-            except (InvalidOperation, ValueError):
-                ventas_efectivo += subtotal
+        if qr_c is not None or efectivo_c is not None:
+            # Pago mixto estructurado (#13): montos en columnas propias.
+            ventas_qr += Decimal(int(qr_c or 0)) / Decimal(100)
+            ventas_efectivo += Decimal(int(efectivo_c or 0)) / Decimal(100)
         else:
+            # Venta antigua sin desglose migrable: todo a efectivo.
             ventas_efectivo += subtotal
 
     total_ventas = ventas_efectivo + ventas_qr + ventas_tarjeta + ventas_otros

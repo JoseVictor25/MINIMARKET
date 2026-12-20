@@ -1824,6 +1824,16 @@ class CobrarDialog(QDialog):
             self.monto_recibido = self.total
             self.vuelto = Decimal("0.00")
         elif metodo == "mixto":
+            if self.monto_qr > self.total:
+                self.lbl_error.setText(
+                    "⚠ El monto por QR no puede superar el total de la venta."
+                )
+                self.lbl_error.show()
+                return
+            if self.monto_qr < 0 or self.monto_efectivo < 0:
+                self.lbl_error.setText("⚠ Los montos del pago mixto no pueden ser negativos.")
+                self.lbl_error.show()
+                return
             if self.monto_qr + self.monto_efectivo < self.total:
                 self.lbl_error.setText("⚠ La suma de QR y Efectivo no cubre el total.")
                 self.lbl_error.show()
@@ -1878,6 +1888,8 @@ class CobrarDialog(QDialog):
                     qr_confirmado=qr_conf,
                     referencia_pago=ref_pago,
                     comprobante_pago=comp_pago,
+                    monto_qr_bs=self.monto_qr if metodo == "mixto" else None,
+                    monto_efectivo_bs=self.monto_efectivo if metodo == "mixto" else None,
                 )
 
                 # Generar Ticket PDF

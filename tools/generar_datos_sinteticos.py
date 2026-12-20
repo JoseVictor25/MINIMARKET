@@ -198,12 +198,16 @@ def generar(ruta_salida: str | Path, num_ventas: int = 50_000,
 
         observacion = None
         qr_confirmado = metodo == "qr"
+        monto_qr_c = None
+        monto_efectivo_c = None
         if metodo == "mixto":
             qr_c = rng.randint(int(total_c * 0.2), max(int(total_c * 0.2), int(total_c * 0.8)))
             ef_c = total_c - qr_c
             observacion = (
                 f"Pago Mixto: QR Bs {qr_c / 100:.2f} + Efectivo Bs {ef_c / 100:.2f}"
             )
+            monto_qr_c = qr_c
+            monto_efectivo_c = ef_c
             qr_confirmado = True
 
         venta = {
@@ -223,6 +227,8 @@ def generar(ruta_salida: str | Path, num_ventas: int = 50_000,
             "motivo_anulacion": "Venta anulada sintética" if anulada else None,
             "fecha_anulacion": (fecha + timedelta(minutes=5)) if anulada else None,
             "anulado_por_id": 1 if anulada else None,
+            "monto_qr_c": monto_qr_c,
+            "monto_efectivo_c": monto_efectivo_c,
             "usuario_id": rng.randint(1, 3),
             "cliente_id": rng.choice([None, None, None] + list(range(1, 21))),
             "sesion_caja_id": rng.randint(1, 60),

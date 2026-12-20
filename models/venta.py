@@ -113,6 +113,12 @@ class Venta(Base):
     referencia_pago: Mapped[str | None] = mapped_column(String(100), nullable=True, default=None)
     comprobante_pago: Mapped[str | None] = mapped_column(String(500), nullable=True, default=None)
 
+    # Pago mixto estructurado (#13): montos aplicados a QR y efectivo, en
+    # centavos enteros. Solo se llenan en ventas con metodo_pago == "mixto".
+    # NULL indica una venta antigua que no se pudo desglosar (se migra una vez).
+    _monto_qr_c: Mapped[int | None] = mapped_column("monto_qr_c", Integer, nullable=True)
+    _monto_efectivo_c: Mapped[int | None] = mapped_column("monto_efectivo_c", Integer, nullable=True)
+
     # Auditoría de edición del método de pago (solo administradores)
     metodo_pago_original: Mapped[str | None] = mapped_column(String(30), nullable=True)
     motivo_edicion: Mapped[str | None] = mapped_column(String(300), nullable=True)
@@ -141,6 +147,38 @@ class Venta(Base):
     def total_bs(self) -> Decimal:
         """Derivado: suma de subtotales de todos los detalles."""
         return sum((d.subtotal_bs for d in self.detalles), Decimal("0.00"))
+
+    @property
+    def monto_qr_bs(self) -> Decimal | None:
+        """Monto aplicado por QR en un pago mixto (None si no se registró)."""
+        if self._monto_qr_c is None:
+            return None
+        return Decimal(self._monto_qr_c) / 100
+
+    @monto_qr_bs.setter
+    def monto_qr_bs(self, valor):
+        if valor is None:
+            self._monto_qr_c = None
+            return
+        self._monto_qr_c = int(
+            (Decimal(str(valor)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+
+    @property
+    def monto_efectivo_bs(self) -> Decimal | None:
+        """Monto aplicado en efectivo en un pago mixto (None si no se registró)."""
+        if self._monto_efectivo_c is None:
+            return None
+        return Decimal(self._monto_efectivo_c) / 100
+
+    @monto_efectivo_bs.setter
+    def monto_efectivo_bs(self, valor):
+        if valor is None:
+            self._monto_efectivo_c = None
+            return
+        self._monto_efectivo_c = int(
+            (Decimal(str(valor)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
 
     def __repr__(self):
         return f"<Venta #{self.numero_transaccion} {self.estado} {self.total_bs} Bs>"

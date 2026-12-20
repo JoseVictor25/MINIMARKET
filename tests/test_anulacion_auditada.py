@@ -101,6 +101,8 @@ class AnulacionAuditadaTest(unittest.TestCase):
             metodo_pago="mixto",
             observacion="Pago Mixto: QR Bs 5.00 + Efectivo Bs 15.00",
             sesion_caja_id=self.caja.id,
+            monto_qr_bs=Decimal("5.00"),
+            monto_efectivo_bs=Decimal("15.00"),
         )
         self.session.commit()
         self.venta_id = self.venta.id

@@ -284,6 +284,7 @@ class MigracionPresentacionesTest(unittest.TestCase):
                 "compras_afectadas": 1,
                 "detalles_venta_migrados": 0,
                 "ventas_afectadas_costo": 0,
+                "ventas_mixtas_migradas": 0,
             })
 
             # Segunda ejecución: no cambia nada ni crea otro respaldo.
@@ -300,6 +301,7 @@ class MigracionPresentacionesTest(unittest.TestCase):
                 "compras_afectadas": 0,
                 "detalles_venta_migrados": 0,
                 "ventas_afectadas_costo": 0,
+                "ventas_mixtas_migradas": 0,
             })
             self.assertEqual(list(self.backups.iterdir()), respaldos_antes)
 

@@ -255,6 +255,7 @@ class MigracionCostoHistoricoVentasTest(unittest.TestCase):
                 "compras_afectadas": 0,
                 "detalles_venta_migrados": 3,
                 "ventas_afectadas_costo": 2,
+                "ventas_mixtas_migradas": 0,
             })
 
             con = sqlite3.connect(str(self.db_path))
@@ -289,6 +290,7 @@ class MigracionCostoHistoricoVentasTest(unittest.TestCase):
                 "compras_afectadas": 0,
                 "detalles_venta_migrados": 0,
                 "ventas_afectadas_costo": 0,
+                "ventas_mixtas_migradas": 0,
             })
             self.assertEqual(list(self.backups.iterdir()), respaldos_antes)
 

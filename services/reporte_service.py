@@ -4,7 +4,6 @@ services/reporte_service.py – Lógica de analítica, estadísticas y generaci�
 from __future__ import annotations
 
 import csv
-import re
 from datetime import datetime, date, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -24,19 +23,6 @@ from models.venta import Venta, DetalleVenta
 from models.producto import Producto
 from models.categoria import Categoria
 from models.usuario import Usuario
-
-
-def _parse_mixto(obs: str | None) -> tuple[Decimal, Decimal]:
-    """Extrae montos de QR y Efectivo desde la nota de un pago mixto."""
-    if not obs:
-        return Decimal("0.00"), Decimal("0.00")
-    match = re.search(r"QR Bs\s*([\d\.]+)\s*\+\s*Efectivo Bs\s*([\d\.]+)", obs, re.IGNORECASE)
-    if match:
-        try:
-            return Decimal(match.group(1)), Decimal(match.group(2))
-        except Exception:
-            pass
-    return Decimal("0.00"), Decimal("0.00")
 
 
 # Escalas de los enteros guardados en la base: los montos se dividen una sola
@@ -326,23 +312,25 @@ def obtener_desglose_metodos_pago(
             usuario_id,
             columnas=[
                 Venta.id,
-                Venta.observacion,
+                Venta._monto_qr_c,
+                Venta._monto_efectivo_c,
                 expresion_total_ventas_centavos(),
             ],
         )
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
         .filter(func.lower(Venta.metodo_pago) == "mixto")
-        .group_by(Venta.id, Venta.observacion)
+        .group_by(Venta.id, Venta._monto_qr_c, Venta._monto_efectivo_c)
         .all()
     )
 
-    for _venta_id, observacion, total_num in filas_mixtas:
+    for _venta_id, qr_c, efectivo_c, total_num in filas_mixtas:
         subt = _monto_desde_centavos(total_num)
-        mqr, mef = _parse_mixto(observacion)
-        if mqr > 0 or mef > 0:
-            totales["qr"]["monto"] += mqr
-            totales["efectivo"]["monto"] += mef
+        if qr_c is not None or efectivo_c is not None:
+            # Pago mixto estructurado (#13): se usan las columnas propias.
+            totales["qr"]["monto"] += _monto_desde_centavos(qr_c)
+            totales["efectivo"]["monto"] += _monto_desde_centavos(efectivo_c)
         else:
+            # Venta antigua sin desglose migrable: todo a efectivo.
             totales["efectivo"]["monto"] += subt
         totales["efectivo"]["transacciones"] += 1
         totales["qr"]["transacciones"] += 1

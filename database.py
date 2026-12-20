@@ -6,8 +6,9 @@ database.py – Motor SQLite + SQLAlchemy.
 - init_db() crea las tablas si no existen y siembra datos iniciales.
 """
 from contextlib import contextmanager
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+import re
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
@@ -66,6 +67,8 @@ _COLUMNAS_VENTAS = (
     ("motivo_anulacion", "ALTER TABLE ventas ADD COLUMN motivo_anulacion VARCHAR(300)"),
     ("fecha_anulacion", "ALTER TABLE ventas ADD COLUMN fecha_anulacion DATETIME"),
     ("anulado_por_id", "ALTER TABLE ventas ADD COLUMN anulado_por_id INTEGER REFERENCES usuarios(id)"),
+    ("monto_qr_c", "ALTER TABLE ventas ADD COLUMN monto_qr_c INTEGER"),
+    ("monto_efectivo_c", "ALTER TABLE ventas ADD COLUMN monto_efectivo_c INTEGER"),
 )
 _COLUMNAS_USUARIOS = (
     ("qr_imagen", "ALTER TABLE usuarios ADD COLUMN qr_imagen VARCHAR(500)"),
@@ -115,6 +118,7 @@ def _estadisticas_migracion_vacias() -> dict[str, int]:
         "compras_afectadas": 0,
         "detalles_venta_migrados": 0,
         "ventas_afectadas_costo": 0,
+        "ventas_mixtas_migradas": 0,
     }
 
 # Índices de rendimiento (punto 6). Se crean con IF NOT EXISTS para que
@@ -284,6 +288,55 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
             for col, sql in _COLUMNAS_VENTAS:
                 if col not in columnas_ventas:
                     conn.execute(text(sql))
+
+            # Pago mixto (#13): las ventas anteriores se desglosan una sola vez
+            # desde su observación hacia columnas propias (centavos enteros).
+            if _tabla_existe(conn, "detalle_ventas"):
+                total_expr = (
+                    "COALESCE((SELECT SUM(CAST((d.cantidad_m * d.precio_unitario_c "
+                    "+ 500) / 1000 AS INTEGER)) FROM detalle_ventas d "
+                    "WHERE d.venta_id = v.id), 0)"
+                )
+            else:
+                total_expr = "0"
+            filas_mixtas = conn.execute(text(
+                "SELECT v.id, v.observacion, "
+                + total_expr
+                + " FROM ventas v "
+                "WHERE LOWER(COALESCE(v.metodo_pago, '')) = 'mixto' "
+                "AND v.monto_qr_c IS NULL AND v.monto_efectivo_c IS NULL"
+            )).fetchall()
+            for venta_id, observacion, total_c in filas_mixtas:
+                qr_c = 0
+                efectivo_c = int(total_c or 0)
+                match = re.search(
+                    r"QR Bs\s*([\d\.]+)\s*\+\s*Efectivo Bs\s*([\d\.]+)",
+                    observacion or "",
+                    re.IGNORECASE,
+                )
+                if match:
+                    try:
+                        qr_c = int(
+                            (Decimal(match.group(1)) * 100).quantize(
+                                Decimal("1"), rounding=ROUND_HALF_UP
+                            )
+                        )
+                        efectivo_c = int(
+                            (Decimal(match.group(2)) * 100).quantize(
+                                Decimal("1"), rounding=ROUND_HALF_UP
+                            )
+                        )
+                    except InvalidOperation:
+                        qr_c = 0
+                        efectivo_c = int(total_c or 0)
+                conn.execute(
+                    text(
+                        "UPDATE ventas SET monto_qr_c = :qr, "
+                        "monto_efectivo_c = :ef WHERE id = :id"
+                    ),
+                    {"qr": qr_c, "ef": efectivo_c, "id": venta_id},
+                )
+            conteo["ventas_mixtas_migradas"] = len(filas_mixtas)
 
         if _tabla_existe(conn, "usuarios"):
             columnas_usuarios = _columnas_tabla(conn, "usuarios")

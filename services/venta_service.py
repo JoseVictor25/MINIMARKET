@@ -84,6 +84,8 @@ def registrar_venta(
     qr_confirmado: bool = False,
     referencia_pago: str | None = None,
     comprobante_pago: str | None = None,
+    monto_qr_bs: Decimal | None = None,
+    monto_efectivo_bs: Decimal | None = None,
 ) -> Venta:
     """
     Registra una venta completa en una sola transacción.
@@ -98,11 +100,14 @@ def registrar_venta(
     :param qr_confirmado:  Indica si el pago QR fue confirmado por el cajero.
     :param referencia_pago: Número de transacción o referencia del pago.
     :param comprobante_pago: Ruta a la imagen del comprobante adjunto.
+    :param monto_qr_bs:    Monto aplicado por QR (obligatorio en pago mixto).
+    :param monto_efectivo_bs: Monto aplicado en efectivo (obligatorio en pago mixto).
     :returns:              Venta creada.
     :raises StockInsuficienteError: Si algún producto no tiene stock.
     :raises CajaNoValidaError: Si la caja no existe, está cerrada o es de otro usuario.
-    :raises ValueError: Si la lista está vacía, algún producto está inactivo o
-        alguna cantidad es inválida (<= 0 o más de 3 decimales).
+    :raises ValueError: Si la lista está vacía, algún producto está inactivo,
+        alguna cantidad es inválida (<= 0 o más de 3 decimales) o los montos
+        del pago mixto no son válidos (QR mayor al total, suma insuficiente).
     """
     # 0. Validar propiedad y estado de la caja antes de modificar nada
     if sesion_caja_id is not None:
@@ -155,6 +160,44 @@ def registrar_venta(
         if prod.stock_actual < total:
             raise StockInsuficienteError(prod, prod.stock_actual, total)
 
+    # Validar montos estructurados del pago mixto antes de modificar nada.
+    qr_c = None
+    efectivo_c = None
+    if (metodo_pago or "").strip().lower() == "mixto":
+        if monto_qr_bs is None or monto_efectivo_bs is None:
+            raise ValueError(
+                "El pago mixto requiere indicar el monto por QR y el monto en efectivo."
+            )
+        qr_dec = Decimal(str(monto_qr_bs))
+        efectivo_dec = Decimal(str(monto_efectivo_bs))
+        if qr_dec < 0 or efectivo_dec < 0:
+            raise ValueError("Los montos del pago mixto no pueden ser negativos.")
+        qr_c = int((qr_dec * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+        efectivo_c = int(
+            (efectivo_dec * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
+        qr_aplicado = Decimal(qr_c) / 100
+        efectivo_aplicado = Decimal(efectivo_c) / 100
+        total_venta = sum(
+            (
+                (cant * prod.precio_venta_bs).quantize(
+                    Decimal("0.01"), rounding=ROUND_HALF_UP
+                )
+                for prod, cant, _ in items_validados
+            ),
+            Decimal("0.00"),
+        )
+        if qr_aplicado > total_venta:
+            raise ValueError(
+                f"El monto por QR ({qr_aplicado:.2f}) no puede superar el total "
+                f"de la venta ({total_venta:.2f})."
+            )
+        if qr_aplicado + efectivo_aplicado < total_venta:
+            raise ValueError(
+                f"La suma de QR y efectivo ({qr_aplicado + efectivo_aplicado:.2f}) "
+                f"no cubre el total de la venta ({total_venta:.2f})."
+            )
+
     # 2. Crear cabecera
     venta = Venta(
         numero_transaccion=_siguiente_numero_transaccion(session),
@@ -168,6 +211,8 @@ def registrar_venta(
         qr_confirmado=qr_confirmado,
         referencia_pago=referencia_pago,
         comprobante_pago=comprobante_pago,
+        _monto_qr_c=qr_c,
+        _monto_efectivo_c=efectivo_c,
     )
     session.add(venta)
     session.flush()  # Obtiene venta.id sin commit
