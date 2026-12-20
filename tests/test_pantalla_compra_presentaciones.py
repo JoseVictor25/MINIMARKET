@@ -502,3 +502,75 @@ def test_producto_dialog_gestiona_presentaciones(entorno):
     assert [(p.nombre, p.unidades_por_presentacion) for p in pres_nuevo] == [
         (UNIDAD, 1), ("Caja", 10),
     ]
+
+
+def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
+    """El botón Quitar queda compacto y con margen dentro de su celda, aun con varias filas."""
+    from PyQt5.QtCore import QPoint
+    from PyQt5.QtWidgets import QPushButton
+    from ui.productos_widget import ProductoDialog
+
+    session = entorno["session"]
+    for nombre, uni in [("Six pack", 6), ("Fardo", 24), ("Docena", 12)]:
+        session.add(Presentacion(
+            producto_id=entorno["producto"].id,
+            nombre=nombre,
+            unidades_por_presentacion=uni,
+        ))
+    session.commit()
+
+    dlg = ProductoDialog(session, entorno["producto"], usuario=entorno["admin"])
+    dlg.show()
+    _app().processEvents()
+    try:
+        tabla = dlg.tabla_presentaciones
+        assert tabla.rowCount() == 5  # Unidad + Caja + 3 nuevas
+
+        # La fila de "Unidad" no tiene botón (es fija).
+        assert tabla.cellWidget(0, 2) is None
+        assert tabla.item(0, 2).text() == "Fija"
+
+        rects_botones = []
+        for i in range(1, tabla.rowCount()):
+            alto_fila = tabla.rowHeight(i)
+            assert alto_fila >= 34
+            contenedor = tabla.cellWidget(i, 2)
+            assert contenedor is not None
+            botones = contenedor.findChildren(QPushButton)
+            assert len(botones) == 1
+            btn = botones[0]
+            assert btn.text() == "Quitar"
+            assert btn.height() <= alto_fila - 8  # margen arriba y abajo
+
+            celda = tabla.visualRect(tabla.model().index(i, 2))
+            origen = btn.mapTo(tabla.viewport(), QPoint(0, 0))
+            rect_btn = btn.rect().translated(origen)
+            assert celda.contains(rect_btn)
+            assert rect_btn.top() >= celda.top() + 3
+            assert rect_btn.bottom() <= celda.bottom() - 3
+            assert rect_btn.left() >= celda.left() + 3
+            assert rect_btn.right() <= celda.right() - 3
+            rects_botones.append(rect_btn)
+
+        # Los botones de filas consecutivas no se superponen.
+        for arriba, abajo in zip(rects_botones, rects_botones[1:]):
+            assert arriba.bottom() < abajo.top()
+
+        # Al quitar una fila, la tabla se recompone y los botones siguen dentro.
+        contenedor = tabla.cellWidget(2, 2)
+        contenedor.findChild(QPushButton).click()
+        _app().processEvents()
+        assert tabla.rowCount() == 4
+        assert [tabla.item(i, 0).text() for i in range(4)] == [
+            UNIDAD, "Caja", "Fardo", "Docena",
+        ]
+        for i in range(1, 4):
+            btn = tabla.cellWidget(i, 2).findChild(QPushButton)
+            assert btn is not None
+            celda = tabla.visualRect(tabla.model().index(i, 2))
+            rect_btn = btn.rect().translated(
+                btn.mapTo(tabla.viewport(), QPoint(0, 0))
+            )
+            assert celda.contains(rect_btn)
+    finally:
+        dlg.close()

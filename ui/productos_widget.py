@@ -520,10 +520,12 @@ class ProductoDialog(QDialog):
         ])
         self.tabla_presentaciones.horizontalHeader().setSectionResizeMode(0, QHeaderView.Stretch)
         self.tabla_presentaciones.setColumnWidth(1, 150)
-        self.tabla_presentaciones.setColumnWidth(2, 90)
+        self.tabla_presentaciones.setColumnWidth(2, 96)
         self.tabla_presentaciones.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tabla_presentaciones.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tabla_presentaciones.verticalHeader().setVisible(False)
+        self.tabla_presentaciones.verticalHeader().setDefaultSectionSize(34)
+        self.tabla_presentaciones.verticalHeader().setMinimumSectionSize(34)
         self.tabla_presentaciones.setMaximumHeight(135)
         self.tabla_presentaciones.setStyleSheet("""
             QTableWidget {
@@ -840,6 +842,8 @@ class ProductoDialog(QDialog):
             es_unidad = (
                 str(datos.get("nombre", "")).strip().casefold() == UNIDAD.casefold()
             )
+            self.tabla_presentaciones.setRowHeight(i, 34)
+            self.tabla_presentaciones.removeCellWidget(i, 2)
             it_nom = QTableWidgetItem(str(datos.get("nombre", "")))
             self.tabla_presentaciones.setItem(i, 0, it_nom)
             it_uni = QTableWidgetItem(str(int(datos.get("unidades", 1))))
@@ -851,23 +855,37 @@ class ProductoDialog(QDialog):
                 it_fija.setForeground(Qt.gray)
                 self.tabla_presentaciones.setItem(i, 2, it_fija)
             else:
+                contenedor = QWidget()
+                lay_btn = QHBoxLayout(contenedor)
+                lay_btn.setContentsMargins(6, 4, 6, 4)
+                lay_btn.setSpacing(0)
                 btn = QPushButton("Quitar")
                 btn.setAutoDefault(False)
                 btn.setCursor(Qt.PointingHandCursor)
+                btn.setFixedHeight(24)
+                btn.setMinimumWidth(60)
                 btn.setStyleSheet("""
                     QPushButton {
-                        background: #991b1b;
-                        color: #ffffff;
-                        border: 1px solid #f87171;
+                        background: #7f1d1d;
+                        color: #fee2e2;
+                        border: 1px solid #b91c1c;
                         border-radius: 5px;
-                        font-size: 11px;
+                        font-size: 10px;
                         font-weight: bold;
-                        padding: 2px 6px;
+                        padding: 0 8px;
                     }
-                    QPushButton:hover { background: #7f1d1d; }
+                    QPushButton:hover {
+                        background: #991b1b;
+                        border-color: #f87171;
+                        color: #ffffff;
+                    }
+                    QPushButton:pressed { background: #450a0a; }
                 """)
                 btn.clicked.connect(lambda _, fila=i: self._quitar_presentacion(fila))
-                self.tabla_presentaciones.setCellWidget(i, 2, btn)
+                lay_btn.addStretch()
+                lay_btn.addWidget(btn)
+                lay_btn.addStretch()
+                self.tabla_presentaciones.setCellWidget(i, 2, contenedor)
 
     def _agregar_presentacion(self):
         nombre = self.input_pres_nombre.text().strip()
