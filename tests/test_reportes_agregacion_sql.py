@@ -340,7 +340,9 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             resumen, consultas = self._capturar_selects(
                 lambda: obtener_resumen_caja(s, self.caja_id)
             )
-            self.assertEqual(len(consultas), 3)
+            # 1 agrupada de ventas + 1 de mixtos + 1 de movimientos de caja
+            # (#14, siempre consulta aunque no haya movimientos) + 1 de sesión.
+            self.assertEqual(len(consultas), 4)
             self.assertEqual(resumen["base_inicial"], Decimal("100.00"))
             self.assertEqual(resumen["ventas_efectivo"], Decimal("28.34"))
             self.assertEqual(resumen["ventas_qr"], Decimal("25.50"))

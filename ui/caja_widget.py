@@ -26,7 +26,11 @@ from services.caja_service import (
     cajas_abiertas,
     cajas_abiertas_usuario,
 )
-from ui.caja_dialog import AperturaCajaDialog, CierreCajaDialog
+from ui.caja_dialog import (
+    AperturaCajaDialog,
+    CierreCajaDialog,
+    MovimientosCajaDialog,
+)
 from config import CURRENCY
 from ui.styles import PALETTE, normalizar_botones
 
@@ -252,6 +256,23 @@ class CajaWidget(QWidget):
 
                 self.lay_actual.addLayout(top_fila)
                 acciones_fila = QHBoxLayout()
+                btn_mov = QPushButton("💸 Movimientos")
+                btn_mov.setFixedHeight(36)
+                btn_mov.setToolTip("Registrar retiros, gastos y pagos a proveedores en efectivo")
+                btn_mov.setStyleSheet(f"""
+                    QPushButton {{
+                        background: {PALETTE['bg_hover']};
+                        color: {PALETTE['text_primary']};
+                        border: 1px solid {PALETTE['border']};
+                        border-radius: 6px;
+                        padding: 4px 12px;
+                        font-size: 13px;
+                    }}
+                    QPushButton:hover {{ color: white; background: {PALETTE['bg_surface']}; }}
+                """)
+                btn_mov.clicked.connect(lambda: self._gestionar_movimientos(caja.id))
+                acciones_fila.addWidget(btn_mov, 1)
+
                 btn_ticket = QPushButton("📄 Ver Arqueo Actual")
                 btn_ticket.setFixedHeight(36)
                 btn_ticket.setStyleSheet(f"""
@@ -368,6 +389,19 @@ class CajaWidget(QWidget):
 
                 self.lay_actual.addLayout(chips_lay)
 
+                lbl_salidas = QLabel(
+                    f"Salidas de efectivo: Retiros {CURRENCY} {resumen['retiros_efectivo']:.2f}  ·  "
+                    f"Gastos {CURRENCY} {resumen['gastos_efectivo']:.2f}  ·  "
+                    f"Pagos a proveedores {CURRENCY} {resumen['pagos_proveedores_efectivo']:.2f}  "
+                    f"(Total {CURRENCY} {resumen['total_egresos_efectivo']:.2f})"
+                )
+                lbl_salidas.setWordWrap(True)
+                lbl_salidas.setStyleSheet(
+                    f"color: {PALETTE['text_secondary']}; font-size: 12px; "
+                    f"background: rgba(245, 158, 11, 0.08); border-radius: 6px; padding: 6px 8px;"
+                )
+                self.lay_actual.addWidget(lbl_salidas)
+
     def _cargar_historial(self):
         with get_session() as session:
             query = session.query(SesionCaja)
@@ -445,6 +479,13 @@ class CajaWidget(QWidget):
     def _abrir_caja_dialog(self):
         dlg = AperturaCajaDialog(self.usuario, self)
         if dlg.exec() == QDialog.Accepted:
+            self.actualizar()
+            self.datos_actualizados.emit("caja")
+
+    def _gestionar_movimientos(self, sesion_id: int):
+        dlg = MovimientosCajaDialog(sesion_id, self.usuario, self)
+        dlg.exec()
+        if dlg.actualizado:
             self.actualizar()
             self.datos_actualizados.emit("caja")
 

@@ -9,4 +9,4 @@ from .presentacion import Presentacion      # noqa
 from .compra import Compra, DetalleCompra   # noqa
 from .venta import Venta, DetalleVenta      # noqa
 from .ajuste_inventario import AjusteInventario  # noqa
-from .caja import SesionCaja          # noqa
+from .caja import SesionCaja, MovimientoCaja  # noqa

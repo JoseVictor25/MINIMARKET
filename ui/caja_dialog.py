@@ -15,18 +15,21 @@ from PyQt5.QtWidgets import (
     QLabel, QLineEdit, QPushButton, QComboBox,
     QDateEdit, QFrame, QMessageBox, QTextEdit,
     QScrollArea, QWidget, QStyledItemDelegate, QApplication,
+    QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView,
 )
 from PyQt5.QtGui import QFont, QDoubleValidator
 
 from database import get_session, SessionLocal
 from models.usuario import Usuario
-from models.caja import SesionCaja
+from models.caja import SesionCaja, MovimientoCaja
 from services.caja_service import (
     abrir_caja,
     obtener_resumen_caja,
     cerrar_caja,
     generar_ticket_arqueo_pdf,
     construir_layout_arqueo,
+    registrar_movimiento_caja,
+    listar_movimientos_caja,
     CajaYaAbiertaError,
 )
 from services.print_service import imprimir_layout
@@ -864,6 +867,213 @@ class ConfirmarCierreDialog(_BotonesCaja, QDialog):
 #  FORMULARIO DE CIERRE Y ARQUEO DE CAJA
 # ══════════════════════════════════════════════════════════════════════════════
 
+class MovimientosCajaDialog(_BotonesCaja, QDialog):
+    """Lista y registra retiros, gastos y pagos a proveedores en efectivo."""
+
+    def __init__(self, sesion_caja_id: int, usuario: Usuario, parent=None):
+        super().__init__(parent)
+        self.sesion_caja_id = sesion_caja_id
+        self.usuario = usuario
+        self.actualizado = False
+        self.setWindowTitle(f"Movimientos de Caja #{sesion_caja_id}")
+        self.setMinimumSize(620, 520)
+        self.resize(720, 580)
+        self.setModal(True)
+        self.setStyleSheet(f"""
+            QDialog {{
+                background-color: {PALETTE['bg_base']};
+                color: {PALETTE['white']};
+            }}
+        """)
+        self._build_ui()
+        self._cargar_movimientos()
+
+    def _build_ui(self):
+        root = QVBoxLayout(self)
+        root.setContentsMargins(20, 18, 20, 18)
+        root.setSpacing(12)
+
+        lbl_tit = QLabel(f"💸  MOVIMIENTOS DE CAJA #{self.sesion_caja_id}")
+        lbl_tit.setFont(QFont("Segoe UI", 14, QFont.Bold))
+        lbl_tit.setStyleSheet(f"color: {PALETTE['white']};")
+        root.addWidget(lbl_tit)
+
+        lbl_sub = QLabel(
+            "Registre salidas de efectivo del turno. Todas reducen el efectivo esperado al cerrar."
+        )
+        lbl_sub.setWordWrap(True)
+        lbl_sub.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 12px;")
+        root.addWidget(lbl_sub)
+
+        self.tabla = QTableWidget()
+        self.tabla.setColumnCount(4)
+        self.tabla.setHorizontalHeaderLabels(
+            ["Fecha y hora", "Tipo", "Descripción", f"Monto ({CURRENCY})"]
+        )
+        self.tabla.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
+        self.tabla.horizontalHeader().setSectionResizeMode(2, QHeaderView.Stretch)
+        self.tabla.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tabla.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tabla.verticalHeader().setVisible(False)
+        self.tabla.setAlternatingRowColors(True)
+        root.addWidget(self.tabla, 1)
+
+        form_card = QFrame()
+        form_card.setStyleSheet(f"""
+            QFrame {{
+                background: {PALETTE['bg_card']};
+                border: 1px solid {PALETTE['border']};
+                border-radius: 10px;
+            }}
+            QLabel {{ background: transparent; border: none; }}
+        """)
+        form = QGridLayout(form_card)
+        form.setContentsMargins(14, 12, 14, 12)
+        form.setHorizontalSpacing(10)
+        form.setVerticalSpacing(8)
+
+        def estilo_input(widget):
+            widget.setFixedHeight(36)
+            widget.setStyleSheet(f"""
+                background: {PALETTE['bg_input']};
+                color: {PALETTE['white']};
+                border: 1px solid {PALETTE['border']};
+                border-radius: 6px;
+                padding: 4px 8px;
+                font-size: 13px;
+            """)
+
+        lbl_tipo = QLabel("Tipo:")
+        lbl_tipo.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 13px;")
+        form.addWidget(lbl_tipo, 0, 0)
+        self.combo_tipo = QComboBox()
+        estilo_input(self.combo_tipo)
+        for tipo in MovimientoCaja.TIPOS_VALIDOS:
+            self.combo_tipo.addItem(MovimientoCaja.ETIQUETAS[tipo], tipo)
+        form.addWidget(self.combo_tipo, 0, 1)
+
+        lbl_monto = QLabel(f"Monto ({CURRENCY}):")
+        lbl_monto.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 13px;")
+        form.addWidget(lbl_monto, 0, 2)
+        self.input_monto = QLineEdit()
+        self.input_monto.setPlaceholderText("0.00")
+        self.input_monto.setAlignment(Qt.AlignRight)
+        self.input_monto.setFixedWidth(120)
+        estilo_input(self.input_monto)
+        form.addWidget(self.input_monto, 0, 3)
+
+        lbl_desc = QLabel("Descripción:")
+        lbl_desc.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 13px;")
+        form.addWidget(lbl_desc, 1, 0)
+        self.input_descripcion = QLineEdit()
+        self.input_descripcion.setMaxLength(300)
+        self.input_descripcion.setPlaceholderText(
+            "Detalle, motivo o referencia (obligatorio)"
+        )
+        estilo_input(self.input_descripcion)
+        form.addWidget(self.input_descripcion, 1, 1, 1, 3)
+
+        self.lbl_estado = QLabel("")
+        self.lbl_estado.setWordWrap(True)
+        self.lbl_estado.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 12px;")
+        form.addWidget(self.lbl_estado, 2, 0, 1, 4)
+
+        root.addWidget(form_card)
+
+        btns = QHBoxLayout()
+        btns.setSpacing(10)
+        self.btn_registrar = QPushButton("➕ Registrar movimiento")
+        self.btn_registrar.setFixedHeight(40)
+        self.btn_registrar.setCursor(Qt.PointingHandCursor)
+        self.btn_registrar.setStyleSheet(f"""
+            QPushButton {{
+                background: {PALETTE['accent']};
+                color: white;
+                border: none;
+                border-radius: 7px;
+                padding: 0 16px;
+                font-size: 13px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{ background: {PALETTE['accent_hover']}; }}
+        """)
+        self.btn_registrar.clicked.connect(self._registrar)
+        btns.addWidget(self.btn_registrar, 1)
+
+        self.btn_cerrar = QPushButton("Cerrar")
+        self.btn_cerrar.setFixedHeight(40)
+        self.btn_cerrar.setCursor(Qt.PointingHandCursor)
+        self.btn_cerrar.setStyleSheet(f"""
+            QPushButton {{
+                background: {PALETTE['bg_hover']};
+                color: {PALETTE['text_primary']};
+                border: 1px solid {PALETTE['border']};
+                border-radius: 7px;
+                padding: 0 18px;
+                font-size: 13px;
+                font-weight: 600;
+            }}
+            QPushButton:hover {{ color: white; }}
+        """)
+        self.btn_cerrar.clicked.connect(self.accept)
+        btns.addWidget(self.btn_cerrar)
+        root.addLayout(btns)
+
+    def _cargar_movimientos(self):
+        with get_session() as session:
+            movimientos = listar_movimientos_caja(session, self.sesion_caja_id)
+            filas = [
+                (
+                    m.fecha.strftime("%d/%m/%Y %H:%M") if m.fecha else "-",
+                    m.tipo_etiqueta,
+                    m.descripcion,
+                    m.monto_bs,
+                )
+                for m in movimientos
+            ]
+        self.tabla.setRowCount(len(filas))
+        for i, (fecha, tipo, descripcion, monto) in enumerate(filas):
+            self.tabla.setItem(i, 0, QTableWidgetItem(fecha))
+            self.tabla.setItem(i, 1, QTableWidgetItem(tipo))
+            self.tabla.setItem(i, 2, QTableWidgetItem(descripcion))
+            it_monto = QTableWidgetItem(f"{monto:.2f}")
+            it_monto.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tabla.setItem(i, 3, it_monto)
+
+    def _registrar(self):
+        tipo = self.combo_tipo.currentData()
+        monto_txt = self.input_monto.text().strip().replace(",", ".")
+        descripcion = self.input_descripcion.text().strip()
+        try:
+            monto = Decimal(monto_txt) if monto_txt else Decimal("0")
+        except Exception:
+            self.lbl_estado.setStyleSheet(f"color: {PALETTE['danger']}; font-size: 12px;")
+            self.lbl_estado.setText("⚠ Ingrese un monto válido.")
+            return
+
+        try:
+            with get_session() as session:
+                registrar_movimiento_caja(
+                    session,
+                    self.sesion_caja_id,
+                    self.usuario.id,
+                    tipo,
+                    monto,
+                    descripcion,
+                )
+        except Exception as e:
+            self.lbl_estado.setStyleSheet(f"color: {PALETTE['danger']}; font-size: 12px;")
+            self.lbl_estado.setText(f"⚠ {e}")
+            return
+
+        self.actualizado = True
+        self.input_monto.clear()
+        self.input_descripcion.clear()
+        self.lbl_estado.setStyleSheet(f"color: {PALETTE['success']}; font-size: 12px;")
+        self.lbl_estado.setText("✓ Movimiento registrado correctamente.")
+        self._cargar_movimientos()
+
+
 class CierreCajaDialog(_BotonesCaja, QDialog):
     """
     Formulario de Arqueo y Cierre de Caja con diseño espacioso,
@@ -1003,6 +1213,12 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
         fila_resumen("    Ventas Tarjeta:", self.resumen["ventas_tarjeta"])
         if self.resumen["ventas_otros"] > 0:
             fila_resumen("    Otros Medios:", self.resumen["ventas_otros"])
+        fila_resumen("(-) Retiros de Efectivo:", self.resumen["retiros_efectivo"])
+        fila_resumen("(-) Gastos de Caja:", self.resumen["gastos_efectivo"])
+        fila_resumen(
+            "(-) Pagos a Proveedores:",
+            self.resumen["pagos_proveedores_efectivo"],
+        )
 
         linea = QFrame()
         linea.setFixedHeight(1)

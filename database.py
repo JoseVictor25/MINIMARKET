@@ -75,6 +75,7 @@ _COLUMNAS_USUARIOS = (
 )
 _COLUMNAS_SESIONES_CAJA = (
     ("observacion_cierre", "ALTER TABLE sesiones_caja ADD COLUMN observacion_cierre VARCHAR(300)"),
+    ("resumen_cierre_json", "ALTER TABLE sesiones_caja ADD COLUMN resumen_cierre_json TEXT"),
 )
 _COLUMNAS_COMPRAS = (
     ("estado", "ALTER TABLE compras ADD COLUMN estado VARCHAR(20) NOT NULL DEFAULT 'completada'"),
@@ -107,6 +108,17 @@ _SQL_TABLA_PRESENTACIONES = """
         CONSTRAINT uq_presentaciones_producto_nombre UNIQUE (producto_id, nombre)
     )
 """
+_SQL_TABLA_MOVIMIENTOS_CAJA = """
+    CREATE TABLE IF NOT EXISTS movimientos_caja (
+        id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+        sesion_caja_id INTEGER NOT NULL REFERENCES sesiones_caja(id),
+        usuario_id INTEGER NOT NULL REFERENCES usuarios(id),
+        tipo VARCHAR(30) NOT NULL,
+        monto_c INTEGER NOT NULL,
+        descripcion VARCHAR(300) NOT NULL,
+        fecha DATETIME NOT NULL
+    )
+"""
 
 
 def _estadisticas_migracion_vacias() -> dict[str, int]:
@@ -133,6 +145,7 @@ _INDICES_RENDIMIENTO: tuple[tuple[str, str, str], ...] = (
     ("ix_detalle_compras_compra_id", "detalle_compras", "compra_id"),
     ("ix_ajustes_inventario_producto_id", "ajustes_inventario", "producto_id"),
     ("ix_productos_codigo_barras", "productos", "codigo_barras"),
+    ("ix_movimientos_caja_sesion_caja_id", "movimientos_caja", "sesion_caja_id"),
 )
 
 
@@ -174,11 +187,14 @@ def _hay_migraciones_pendientes(conn) -> bool:
         col not in _columnas_tabla(conn, "usuarios") for col, _ in _COLUMNAS_USUARIOS
     ):
         return True
-    if _tabla_existe(conn, "sesiones_caja") and any(
-        col not in _columnas_tabla(conn, "sesiones_caja")
-        for col, _ in _COLUMNAS_SESIONES_CAJA
-    ):
-        return True
+    if _tabla_existe(conn, "sesiones_caja"):
+        if any(
+            col not in _columnas_tabla(conn, "sesiones_caja")
+            for col, _ in _COLUMNAS_SESIONES_CAJA
+        ):
+            return True
+        if not _tabla_existe(conn, "movimientos_caja"):
+            return True
     if _tabla_existe(conn, "compras"):
         if any(
             col not in _columnas_tabla(conn, "compras")
@@ -349,6 +365,8 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
             for col, sql in _COLUMNAS_SESIONES_CAJA:
                 if col not in columnas_caja:
                     conn.execute(text(sql))
+            if not _tabla_existe(conn, "movimientos_caja"):
+                conn.execute(text(_SQL_TABLA_MOVIMIENTOS_CAJA))
 
         if _tabla_existe(conn, "compras"):
             columnas_compras = _columnas_tabla(conn, "compras")
@@ -498,8 +516,10 @@ def init_db():
     """Crea todas las tablas y siembra datos iniciales si la BD está vacía."""
     import models  # noqa: importación necesaria para registrar los modelos
 
-    Base.metadata.create_all(engine)
+    # Migrar antes de create_all: así el respaldo previo de una base vieja se
+    # toma antes de que create_all agregue tablas nuevas.
     _migrar_esquema(engine)
+    Base.metadata.create_all(engine)
     _seed(SessionLocal())
 
 

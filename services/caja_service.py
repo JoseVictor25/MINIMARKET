@@ -3,8 +3,9 @@ services/caja_service.py – Lógica de negocio para Control de Caja (Apertura, 
 """
 from __future__ import annotations
 
+import json
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -14,7 +15,7 @@ from sqlalchemy.orm import Session, joinedload
 from reportlab.lib.units import mm
 
 from config import APP_NAME, CURRENCY
-from models.caja import SesionCaja
+from models.caja import MovimientoCaja, SesionCaja
 from models.venta import DetalleVenta, Venta
 from services.reporte_service import expresion_total_ventas_centavos
 from services.ticket_service import TicketLayout
@@ -131,9 +132,117 @@ def abrir_caja(
     return nueva_caja
 
 
+def _serializar_resumen(resumen: dict) -> str:
+    """Convierte el resumen a JSON conservando Decimal y fechas sin pérdida."""
+    datos = {}
+    for clave, valor in resumen.items():
+        if isinstance(valor, Decimal):
+            datos[clave] = {"__tipo__": "decimal", "valor": str(valor)}
+        elif isinstance(valor, datetime):
+            datos[clave] = {"__tipo__": "fecha", "valor": valor.isoformat()}
+        else:
+            datos[clave] = valor
+    return json.dumps(datos, ensure_ascii=False)
+
+
+def _deserializar_resumen(texto: str) -> dict:
+    """Reconstruye el resumen guardado al cerrar una sesión de caja."""
+    datos = json.loads(texto)
+    resumen = {}
+    for clave, valor in datos.items():
+        if isinstance(valor, dict) and valor.get("__tipo__") == "decimal":
+            resumen[clave] = Decimal(valor["valor"])
+        elif isinstance(valor, dict) and valor.get("__tipo__") == "fecha":
+            resumen[clave] = datetime.fromisoformat(valor["valor"])
+        else:
+            resumen[clave] = valor
+    return resumen
+
+
+def registrar_movimiento_caja(
+    session: Session,
+    sesion_caja_id: int,
+    usuario_id: int,
+    tipo: str,
+    monto_bs: Decimal | float | str,
+    descripcion: str,
+    fecha: datetime | None = None,
+) -> MovimientoCaja:
+    """
+    Registra un retiro, gasto o pago a proveedor en efectivo sobre una caja abierta.
+
+    Solo el propietario de la sesión puede registrar movimientos mientras esté
+    abierta. El monto debe ser positivo y la descripción es obligatoria.
+    """
+    sesion = session.get(SesionCaja, sesion_caja_id)
+    if not sesion:
+        raise ValueError(f"No existe sesión de caja #{sesion_caja_id}")
+    if usuario_id is None:
+        raise CajaNoAutorizadaError(
+            "Se requiere el usuario autenticado para registrar un movimiento de caja."
+        )
+    if sesion.usuario_id != usuario_id:
+        raise CajaNoAutorizadaError(
+            f"La caja #{sesion_caja_id} pertenece a otro usuario."
+        )
+    if sesion.estado != SesionCaja.ESTADO_ABIERTA:
+        raise ValueError(f"La caja #{sesion_caja_id} no está abierta.")
+
+    tipo_norm = str(tipo or "").strip().lower()
+    if tipo_norm not in MovimientoCaja.TIPOS_VALIDOS:
+        raise ValueError(
+            "Tipo de movimiento inválido. Use 'retiro', 'gasto' o 'pago_proveedor'."
+        )
+
+    desc = str(descripcion or "").strip()
+    if not desc:
+        raise ValueError("La descripción del movimiento es obligatoria.")
+    if len(desc) > 300:
+        raise ValueError("La descripción no puede superar los 300 caracteres.")
+
+    try:
+        monto_dec = Decimal(str(monto_bs))
+    except (InvalidOperation, ValueError, TypeError):
+        raise ValueError("El monto del movimiento no es un número válido.")
+    if not monto_dec.is_finite() or monto_dec <= 0:
+        raise ValueError("El monto del movimiento debe ser mayor que cero.")
+
+    movimiento = MovimientoCaja(
+        sesion_caja_id=sesion_caja_id,
+        usuario_id=usuario_id,
+        tipo=tipo_norm,
+        descripcion=desc,
+        fecha=fecha or datetime.now(),
+    )
+    movimiento.monto_bs = monto_dec
+    if movimiento._monto_c <= 0:
+        raise ValueError("El monto del movimiento debe ser mayor que cero.")
+    session.add(movimiento)
+    session.flush()
+    return movimiento
+
+
+def listar_movimientos_caja(
+    session: Session, sesion_caja_id: int
+) -> list[MovimientoCaja]:
+    """Lista los movimientos de caja de una sesión, del más antiguo al más reciente."""
+    sesion = session.get(SesionCaja, sesion_caja_id)
+    if not sesion:
+        raise ValueError(f"No existe sesión de caja #{sesion_caja_id}")
+    return (
+        session.query(MovimientoCaja)
+        .filter(MovimientoCaja.sesion_caja_id == sesion_caja_id)
+        .order_by(MovimientoCaja.fecha.asc(), MovimientoCaja.id.asc())
+        .all()
+    )
+
+
 def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
     """
     Calcula los totales y desglose de formas de pago para una sesión de caja.
+
+    Si la sesión ya fue cerrada y tiene una copia del resumen, devuelve esa
+    copia congelada para que reimprimir el arqueo no cambie sus cifras.
     """
     sesion = (
         session.query(SesionCaja)
@@ -143,6 +252,11 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
     )
     if not sesion:
         raise ValueError(f"No existe sesión de caja #{sesion_caja_id}")
+    if (
+        sesion.estado == SesionCaja.ESTADO_CERRADA
+        and sesion._resumen_cierre_json
+    ):
+        return _deserializar_resumen(sesion._resumen_cierre_json)
 
     filtro = (
         Venta.sesion_caja_id == sesion_caja_id,
@@ -208,9 +322,38 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
             # Venta antigua sin desglose migrable: todo a efectivo.
             ventas_efectivo += subtotal
 
+    totales_movimientos = (
+        session.query(
+            MovimientoCaja.tipo,
+            func.coalesce(func.sum(MovimientoCaja._monto_c), 0),
+            func.count(MovimientoCaja.id),
+        )
+        .filter(MovimientoCaja.sesion_caja_id == sesion_caja_id)
+        .group_by(MovimientoCaja.tipo)
+        .all()
+    )
+    retiros_efectivo = Decimal("0.00")
+    gastos_efectivo = Decimal("0.00")
+    pagos_proveedores_efectivo = Decimal("0.00")
+    cantidad_movimientos = 0
+    for tipo_mov, total_c, cantidad in totales_movimientos:
+        monto_mov = Decimal(int(total_c or 0)) / Decimal(100)
+        cantidad_movimientos += int(cantidad or 0)
+        if tipo_mov == MovimientoCaja.TIPO_RETIRO:
+            retiros_efectivo += monto_mov
+        elif tipo_mov == MovimientoCaja.TIPO_GASTO:
+            gastos_efectivo += monto_mov
+        elif tipo_mov == MovimientoCaja.TIPO_PAGO_PROVEEDOR:
+            pagos_proveedores_efectivo += monto_mov
+
+    total_egresos_efectivo = (
+        retiros_efectivo + gastos_efectivo + pagos_proveedores_efectivo
+    )
     total_ventas = ventas_efectivo + ventas_qr + ventas_tarjeta + ventas_otros
     base_inicial = sesion.monto_inicial_bs
-    total_efectivo_esperado = base_inicial + ventas_efectivo
+    total_efectivo_esperado = (
+        base_inicial + ventas_efectivo - total_egresos_efectivo
+    )
 
     return {
         "sesion_id": sesion.id,
@@ -226,9 +369,14 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
         "ventas_qr": ventas_qr,
         "ventas_tarjeta": ventas_tarjeta,
         "ventas_otros": ventas_otros,
+        "retiros_efectivo": retiros_efectivo,
+        "gastos_efectivo": gastos_efectivo,
+        "pagos_proveedores_efectivo": pagos_proveedores_efectivo,
+        "total_egresos_efectivo": total_egresos_efectivo,
         "total_ventas": total_ventas,
         "total_efectivo_esperado": total_efectivo_esperado,
         "cantidad_ventas": cantidad_ventas,
+        "cantidad_movimientos": cantidad_movimientos,
     }
 
 
@@ -261,16 +409,22 @@ def cerrar_caja(
     resumen = obtener_resumen_caja(session, sesion_caja_id)
     monto_fisico_dec = Decimal(str(monto_fisico_bs or "0.00"))
     diferencia = monto_fisico_dec - resumen["total_efectivo_esperado"]
+    ahora = datetime.now()
 
-    sesion.fecha_cierre = datetime.now()
+    sesion.fecha_cierre = ahora
     sesion.monto_final_efectivo_bs = monto_fisico_dec
     sesion.diferencia_bs = diferencia
     sesion.estado = SesionCaja.ESTADO_CERRADA
     if observacion:
         sesion.observacion_cierre = observacion
 
+    resumen_cierre = dict(resumen)
+    resumen_cierre["fecha_cierre"] = ahora
+    resumen_cierre["estado"] = SesionCaja.ESTADO_CERRADA
+    sesion._resumen_cierre_json = _serializar_resumen(resumen_cierre)
+
     session.flush()
-    return sesion, resumen
+    return sesion, resumen_cierre
 
 
 def construir_layout_arqueo(
@@ -328,6 +482,12 @@ def construir_layout_arqueo(
     fila("    Ventas Tarjeta:", resumen["ventas_tarjeta"])
     if resumen["ventas_otros"] > 0:
         fila("    Otros Medios:", resumen["ventas_otros"])
+
+    total_egresos = resumen.get("total_egresos_efectivo", Decimal("0.00"))
+    if total_egresos > 0:
+        fila("(-) Retiros de Efectivo:", resumen.get("retiros_efectivo", Decimal("0.00")))
+        fila("(-) Gastos de Caja:", resumen.get("gastos_efectivo", Decimal("0.00")))
+        fila("(-) Pagos a Proveedores:", resumen.get("pagos_proveedores_efectivo", Decimal("0.00")))
 
     layout.line(x1=3 * mm, x2=THERMAL_WIDTH - 3 * mm, width=0.5)
     fila("TOTAL VENTAS:", resumen["total_ventas"], negrita=True)

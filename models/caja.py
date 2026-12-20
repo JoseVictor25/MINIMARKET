@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
-from sqlalchemy import ForeignKey, Integer, String, DateTime
+from sqlalchemy import ForeignKey, Index, Integer, String, DateTime, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
@@ -50,10 +50,20 @@ class SesionCaja(Base):
     # Nota ingresada al cerrar/arquear la caja. Se conserva separada de la
     # observación de apertura para no sobrescribirla.
     observacion_cierre: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    # Copia congelada del resumen al cerrar (JSON): reimprimir el arqueo no
+    # debe recalcular las cifras si los datos subyacentes cambian después.
+    _resumen_cierre_json: Mapped[str | None] = mapped_column(
+        "resumen_cierre_json", Text, nullable=True
+    )
 
     # Relaciones
     usuario = relationship("Usuario")
     ventas = relationship("Venta", back_populates="sesion_caja")
+    movimientos = relationship(
+        "MovimientoCaja",
+        back_populates="sesion_caja",
+        cascade="all, delete-orphan",
+    )
 
     @property
     def monto_inicial_bs(self) -> Decimal:
@@ -91,3 +101,57 @@ class SesionCaja(Base):
 
     def __repr__(self):
         return f"<SesionCaja #{self.id} {self.turno} ({self.estado}) Base: {self.monto_inicial_bs} Bs>"
+
+
+class MovimientoCaja(Base):
+    """Retiro, gasto o pago a proveedor en efectivo dentro de una sesión de caja."""
+
+    __tablename__ = "movimientos_caja"
+    __table_args__ = (
+        Index("ix_movimientos_caja_sesion_caja_id", "sesion_caja_id"),
+    )
+
+    TIPO_RETIRO = "retiro"
+    TIPO_GASTO = "gasto"
+    TIPO_PAGO_PROVEEDOR = "pago_proveedor"
+    TIPOS_VALIDOS = (TIPO_RETIRO, TIPO_GASTO, TIPO_PAGO_PROVEEDOR)
+    ETIQUETAS = {
+        TIPO_RETIRO: "Retiro de efectivo",
+        TIPO_GASTO: "Gasto de caja",
+        TIPO_PAGO_PROVEEDOR: "Pago a proveedor en efectivo",
+    }
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    sesion_caja_id: Mapped[int] = mapped_column(
+        ForeignKey("sesiones_caja.id"), nullable=False
+    )
+    usuario_id: Mapped[int] = mapped_column(
+        ForeignKey("usuarios.id"), nullable=False
+    )
+    tipo: Mapped[str] = mapped_column(String(30), nullable=False)
+    _monto_c: Mapped[int] = mapped_column("monto_c", Integer, nullable=False)
+    descripcion: Mapped[str] = mapped_column(String(300), nullable=False)
+    fecha: Mapped[datetime] = mapped_column(
+        DateTime, nullable=False, default=datetime.now
+    )
+
+    sesion_caja = relationship("SesionCaja", back_populates="movimientos")
+    usuario = relationship("Usuario")
+
+    @property
+    def monto_bs(self) -> Decimal:
+        return _de_centavos(self._monto_c)
+
+    @monto_bs.setter
+    def monto_bs(self, valor):
+        self._monto_c = _a_centavos(valor)
+
+    @property
+    def tipo_etiqueta(self) -> str:
+        return self.ETIQUETAS.get(self.tipo, self.tipo)
+
+    def __repr__(self):
+        return (
+            f"<MovimientoCaja #{self.id} {self.tipo} {self.monto_bs} Bs "
+            f"caja #{self.sesion_caja_id}>"
+        )
