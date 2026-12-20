@@ -524,9 +524,9 @@ class ProductoDialog(QDialog):
         self.tabla_presentaciones.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self.tabla_presentaciones.setSelectionBehavior(QAbstractItemView.SelectRows)
         self.tabla_presentaciones.verticalHeader().setVisible(False)
-        self.tabla_presentaciones.verticalHeader().setDefaultSectionSize(34)
-        self.tabla_presentaciones.verticalHeader().setMinimumSectionSize(34)
-        self.tabla_presentaciones.setMaximumHeight(135)
+        self.tabla_presentaciones.verticalHeader().setDefaultSectionSize(40)
+        self.tabla_presentaciones.verticalHeader().setMinimumSectionSize(40)
+        self.tabla_presentaciones.setMaximumHeight(156)
         self.tabla_presentaciones.setStyleSheet("""
             QTableWidget {
                 background: #101722;
@@ -534,6 +534,9 @@ class ProductoDialog(QDialog):
                 border: 1px solid #2e3c50;
                 border-radius: 6px;
                 gridline-color: #1e293b;
+            }
+            QTableWidget::item {
+                padding: 0px 6px;
             }
             QHeaderView::section {
                 background: #1e293b;
@@ -842,7 +845,7 @@ class ProductoDialog(QDialog):
             es_unidad = (
                 str(datos.get("nombre", "")).strip().casefold() == UNIDAD.casefold()
             )
-            self.tabla_presentaciones.setRowHeight(i, 34)
+            self.tabla_presentaciones.setRowHeight(i, 40)
             self.tabla_presentaciones.removeCellWidget(i, 2)
             it_nom = QTableWidgetItem(str(datos.get("nombre", "")))
             self.tabla_presentaciones.setItem(i, 0, it_nom)
@@ -857,12 +860,12 @@ class ProductoDialog(QDialog):
             else:
                 contenedor = QWidget()
                 lay_btn = QHBoxLayout(contenedor)
-                lay_btn.setContentsMargins(6, 4, 6, 4)
+                lay_btn.setContentsMargins(4, 4, 4, 4)
                 lay_btn.setSpacing(0)
                 btn = QPushButton("Quitar")
                 btn.setAutoDefault(False)
                 btn.setCursor(Qt.PointingHandCursor)
-                btn.setFixedHeight(24)
+                btn.setFixedHeight(28)
                 btn.setMinimumWidth(60)
                 btn.setStyleSheet("""
                     QPushButton {
@@ -870,9 +873,10 @@ class ProductoDialog(QDialog):
                         color: #fee2e2;
                         border: 1px solid #b91c1c;
                         border-radius: 5px;
-                        font-size: 10px;
+                        font-size: 11px;
                         font-weight: bold;
-                        padding: 0 8px;
+                        padding: 2px 10px;
+                        min-height: 0px;
                     }
                     QPushButton:hover {
                         background: #991b1b;

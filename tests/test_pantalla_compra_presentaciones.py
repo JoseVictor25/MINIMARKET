@@ -505,10 +505,13 @@ def test_producto_dialog_gestiona_presentaciones(entorno):
 
 
 def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
-    """El botón Quitar queda compacto y con margen dentro de su celda, aun con varias filas."""
+    """El botón Quitar queda con texto legible y dentro de su celda, aun con el estilo global."""
+    from pathlib import Path
     from PyQt5.QtCore import QPoint
+    from PyQt5.QtGui import QFontDatabase
     from PyQt5.QtWidgets import QPushButton
     from ui.productos_widget import ProductoDialog
+    from ui.styles import STYLESHEET
 
     session = entorno["session"]
     for nombre, uni in [("Six pack", 6), ("Fardo", 24), ("Docena", 12)]:
@@ -519,10 +522,22 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
         ))
     session.commit()
 
+    app = _app()
+    # En modo offscreen sin fuentes del sistema las métricas no representan
+    # el texto real; cargar una fuente instalada para medir el recorte.
+    if not QFontDatabase().families():
+        fuente = Path(r"C:\Windows\Fonts\segoeui.ttf")
+        if fuente.exists():
+            QFontDatabase.addApplicationFont(str(fuente))
+    estilo_anterior = app.styleSheet()
+    app.setStyleSheet(STYLESHEET)
     dlg = ProductoDialog(session, entorno["producto"], usuario=entorno["admin"])
-    dlg.show()
-    _app().processEvents()
     try:
+        dlg.show()
+        app.processEvents()
+        # Dar al diálogo su alto completo para que la tabla muestre sus filas.
+        dlg.resize(dlg.width(), max(dlg.height(), dlg.sizeHint().height()))
+        app.processEvents()
         tabla = dlg.tabla_presentaciones
         assert tabla.rowCount() == 5  # Unidad + Caja + 3 nuevas
 
@@ -533,7 +548,7 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
         rects_botones = []
         for i in range(1, tabla.rowCount()):
             alto_fila = tabla.rowHeight(i)
-            assert alto_fila >= 34
+            assert alto_fila >= 38
             contenedor = tabla.cellWidget(i, 2)
             assert contenedor is not None
             botones = contenedor.findChildren(QPushButton)
@@ -541,6 +556,18 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
             btn = botones[0]
             assert btn.text() == "Quitar"
             assert btn.height() <= alto_fila - 8  # margen arriba y abajo
+            assert btn.sizeHint().height() <= alto_fila - 8
+            assert btn.sizeHint().height() <= btn.height()
+            # Alto de fuente + padding vertical (4) + bordes (2) sin recorte.
+            assert btn.fontMetrics().height() + 6 <= btn.height()
+            # El texto debe caber con su padding horizontal (20) y bordes (2).
+            ancho_texto = btn.fontMetrics().horizontalAdvance(btn.text())
+            assert ancho_texto > 0
+            assert ancho_texto + 22 <= btn.width()
+            assert btn.sizeHint().width() <= btn.width()
+            assert "padding: 2px 10px" in btn.styleSheet()
+            assert "min-height: 0px" in btn.styleSheet()
+            assert "font-size: 11px" in btn.styleSheet()
 
             celda = tabla.visualRect(tabla.model().index(i, 2))
             origen = btn.mapTo(tabla.viewport(), QPoint(0, 0))
@@ -559,7 +586,7 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
         # Al quitar una fila, la tabla se recompone y los botones siguen dentro.
         contenedor = tabla.cellWidget(2, 2)
         contenedor.findChild(QPushButton).click()
-        _app().processEvents()
+        app.processEvents()
         assert tabla.rowCount() == 4
         assert [tabla.item(i, 0).text() for i in range(4)] == [
             UNIDAD, "Caja", "Fardo", "Docena",
@@ -567,6 +594,9 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
         for i in range(1, 4):
             btn = tabla.cellWidget(i, 2).findChild(QPushButton)
             assert btn is not None
+            assert btn.sizeHint().height() <= btn.height()
+            assert btn.sizeHint().width() <= btn.width()
+            assert btn.fontMetrics().horizontalAdvance(btn.text()) + 22 <= btn.width()
             celda = tabla.visualRect(tabla.model().index(i, 2))
             rect_btn = btn.rect().translated(
                 btn.mapTo(tabla.viewport(), QPoint(0, 0))
@@ -574,6 +604,7 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
             assert celda.contains(rect_btn)
     finally:
         dlg.close()
+        app.setStyleSheet(estilo_anterior)
 
 
 def test_pdf_compras_encabezados_y_estados_no_se_parten_a_mitad_de_palabra():
