@@ -1,7 +1,7 @@
 """
 models/ajuste_inventario.py – Ajustes manuales de stock con motivo y responsable.
 """
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from sqlalchemy import ForeignKey, Index, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -39,7 +39,9 @@ class AjusteInventario(Base):
 
     @cantidad.setter
     def cantidad(self, valor):
-        self._cantidad_m = int(Decimal(str(valor)) * 1000)
+        self._cantidad_m = int(
+            (Decimal(str(valor)) * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
 
     @property
     def cantidad_efectiva(self) -> Decimal:

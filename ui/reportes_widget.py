@@ -33,6 +33,7 @@ from services.reporte_service import (
     obtener_rendimiento_cajeros,
     generar_reporte_pdf,
     exportar_ventas_xlsx,
+    formatear_cantidad,
 )
 
 
@@ -490,7 +491,9 @@ class ReportesWidget(QWidget):
             self.lbl_kpi_ticket_val.setText(f"{CURRENCY} {metricas['ticket_promedio']:.2f}")
             self.lbl_kpi_ticket_sub.setText("Promedio por cliente")
 
-            self.lbl_kpi_cant_val.setText(f"{metricas['unidades_vendidas']:.0f} unid.")
+            self.lbl_kpi_cant_val.setText(
+                f"{formatear_cantidad(metricas['unidades_vendidas'])} unid."
+            )
             self.lbl_kpi_cant_sub.setText("Productos despachados")
 
             # 2. Top Productos
@@ -507,7 +510,7 @@ class ReportesWidget(QWidget):
                 self.tabla_top.setItem(i, 2, QTableWidgetItem(p["descripcion"]))
                 self.tabla_top.setItem(i, 3, QTableWidgetItem(p["categoria"]))
 
-                it_cant = QTableWidgetItem(f"{p['cantidad']:.0f}")
+                it_cant = QTableWidgetItem(formatear_cantidad(p["cantidad"]))
                 it_cant.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
                 self.tabla_top.setItem(i, 4, it_cant)
 

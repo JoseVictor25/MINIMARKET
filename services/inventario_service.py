@@ -3,7 +3,7 @@ services/inventario_service.py – Ajustes manuales y consultas de stock.
 """
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import TYPE_CHECKING
 
 from sqlalchemy import select, update
@@ -19,13 +19,15 @@ if TYPE_CHECKING:
 def validar_cantidad_positiva(
     valor,
     etiqueta: str = "La cantidad",
+    producto: Producto | None = None,
 ) -> tuple[Decimal, int]:
     """
-    Valida una cantidad positiva con un máximo de 3 decimales.
+    Valida una cantidad positiva con un máximo de 3 decimales
+    y restringe fracciones a productos con permite_fraccion.
 
     :returns: (cantidad Decimal, cantidad en milésimas entera)
-    :raises ValueError: Si no es numérica, no es finita, es <= 0 o tiene
-        más de 3 decimales.
+    :raises ValueError: Si no es numérica, no es finita, es <= 0, tiene
+        más de 3 decimales, o tiene fracción cuando la unidad no la admite.
     """
     if valor is None or isinstance(valor, bool):
         raise ValueError(f"{etiqueta} debe ser un número válido.")
@@ -43,7 +45,15 @@ def validar_cantidad_positiva(
     except InvalidOperation:
         raise ValueError(f"{etiqueta} admite como máximo 3 decimales.")
 
-    return cantidad, int(cantidad * 1000)
+    if producto is not None and not producto.permite_fraccion:
+        if cantidad != cantidad.quantize(Decimal("1")):
+            raise ValueError(
+                f"El producto '{producto.descripcion}' ({producto.unidad_medida}) "
+                "no admite cantidades fraccionarias (solo enteros)."
+            )
+
+    cant_m = int((cantidad * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+    return cantidad, cant_m
 
 
 def obtener_stock_milesimas(session: Session, producto_id: int) -> int | None:
@@ -134,7 +144,7 @@ def ajustar_stock(
             f"'{getattr(producto, 'descripcion', '')}'."
         )
 
-    cant, cant_m = validar_cantidad_positiva(cantidad)
+    cant, cant_m = validar_cantidad_positiva(cantidad, producto=producto)
 
     if tipo == AjusteInventario.TIPO_SALIDA:
         if not descontar_stock_atomico(session, producto.id, cant_m):

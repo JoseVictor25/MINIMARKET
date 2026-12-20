@@ -156,6 +156,12 @@ def registrar_compra(
         if prod is None or getattr(prod, "id", None) is None:
             raise ValueError("Hay un ítem sin producto válido.")
         cant = _decimal_positivo(item.get("cantidad"), "La cantidad", 3)
+        if not prod.permite_fraccion and cant != cant.quantize(Decimal("1")):
+            raise ValueError(
+                f"El producto '{getattr(prod, 'descripcion', '')}' "
+                f"({prod.unidad_medida}) no admite cantidades fraccionarias "
+                "(solo enteros)."
+            )
         presentacion = _resolver_presentacion(session, prod, item.get("presentacion"))
 
         precio_raw = item.get("precio_unitario_bs")

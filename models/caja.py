@@ -3,7 +3,7 @@ models/caja.py – Modelo de Sesión de Caja (Apertura, Cierre y Arqueo).
 """
 from __future__ import annotations
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from datetime import datetime
 from sqlalchemy import ForeignKey, Integer, String, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
@@ -12,10 +12,12 @@ from database import Base
 
 
 def _a_centavos(valor: Decimal | float | str | None) -> int:
-    """Convierte Bs a centavos enteros."""
+    """Convierte Bs a centavos enteros con redondeo ROUND_HALF_UP."""
     if valor is None:
         return 0
-    return int(Decimal(str(valor)) * 100)
+    return int(
+        (Decimal(str(valor)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    )
 
 
 def _de_centavos(centavos: int | None) -> Decimal:

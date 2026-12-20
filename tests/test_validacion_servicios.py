@@ -104,6 +104,22 @@ class TempDBTestCase(unittest.TestCase):
             metodo_pago="efectivo",
         )
 
+    def _crear_fraccionable(self, codigo="KG01", unidad="KG", stock="10"):
+        producto = Producto(
+            codigo_barras=codigo,
+            descripcion="Producto fraccionable",
+            categoria_id=self.cat.id,
+            unidad_medida=unidad,
+            precio_compra_bs=Decimal("5.00"),
+            precio_venta_bs=Decimal("10.00"),
+            stock_actual=Decimal(stock),
+            stock_minimo=Decimal("1"),
+            activo=True,
+        )
+        self.session.add(producto)
+        self.session.commit()
+        return producto
+
 
 class ValidacionVentaTest(TempDBTestCase):
 
@@ -148,13 +164,24 @@ class ValidacionVentaTest(TempDBTestCase):
         self.assertEqual(self.session.query(Venta).count(), 0)
 
     def test_acepta_cantidad_con_tres_decimales(self):
+        prod_kg = self._crear_fraccionable()
         venta = self._venta([
-            {"producto": self.prod, "cantidad": Decimal("1.250")},
+            {"producto": prod_kg, "cantidad": Decimal("1.250")},
         ])
         self.session.commit()
 
         self.assertEqual(venta.detalles[0].cantidad, Decimal("1.25"))
-        self.assertEqual(self._stock(), Decimal("8.75"))
+        self.session.expire_all()
+        self.assertEqual(
+            self.session.get(Producto, prod_kg.id).stock_actual, Decimal("8.75")
+        )
+
+    def test_rechaza_fraccion_en_producto_un(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._venta([{"producto": self.prod, "cantidad": Decimal("1.5")}])
+        self.assertIn("no admite cantidades fraccionarias", str(ctx.exception))
+        self.assertEqual(self.session.query(Venta).count(), 0)
+        self.assertEqual(self._stock(), Decimal("10"))
 
     def test_lineas_repetidas_no_sobrevenden(self):
         self.prod.stock_actual = Decimal("5")
@@ -264,20 +291,36 @@ class ValidacionAjusteTest(TempDBTestCase):
         self.assertEqual(self._stock(), Decimal("10"))
 
     def test_ajustes_validos_con_fracciones(self):
-        a1 = self._ajustar(Decimal("2.500"), motivo="Reposición")
+        prod_kg = self._crear_fraccionable()
+        a1 = self._ajustar(
+            Decimal("2.500"), motivo="Reposición", producto=prod_kg,
+        )
         self.session.commit()
-        self.assertEqual(self._stock(), Decimal("12.5"))
+        self.session.expire_all()
+        self.assertEqual(
+            self.session.get(Producto, prod_kg.id).stock_actual, Decimal("12.5")
+        )
         self.assertEqual(a1.cantidad, Decimal("2.5"))
 
         a2 = self._ajustar(
             Decimal("1.250"), tipo=AjusteInventario.TIPO_SALIDA,
-            motivo="Merma",
+            motivo="Merma", producto=prod_kg,
         )
         self.session.commit()
-        self.assertEqual(self._stock(), Decimal("11.25"))
+        self.session.expire_all()
+        self.assertEqual(
+            self.session.get(Producto, prod_kg.id).stock_actual, Decimal("11.25")
+        )
         self.assertEqual(a2.cantidad, Decimal("1.25"))
 
         self.assertEqual(self.session.query(AjusteInventario).count(), 2)
+
+    def test_ajuste_rechaza_fraccion_en_producto_un(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._ajustar(Decimal("1.5"), motivo="Conteo")
+        self.assertIn("no admite cantidades fraccionarias", str(ctx.exception))
+        self.assertEqual(self.session.query(AjusteInventario).count(), 0)
+        self.assertEqual(self._stock(), Decimal("10"))
 
     def test_salida_con_stock_desactualizado_se_bloquea(self):
         """Una lectura vieja del producto no permite dejar stock negativo."""

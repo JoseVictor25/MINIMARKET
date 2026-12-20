@@ -17,6 +17,7 @@ from reportlab.lib.units import mm
 from config import APP_NAME, CURRENCY
 from models.caja import SesionCaja
 from models.venta import DetalleVenta, Venta
+from services.reporte_service import expresion_total_ventas_centavos
 from services.ticket_service import TicketLayout
 
 if TYPE_CHECKING:
@@ -149,9 +150,7 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
         Venta.estado == Venta.ESTADO_COMPLETADA,
     )
     metodo_expr = func.lower(func.coalesce(Venta.metodo_pago, ""))
-    total_expr = func.coalesce(
-        func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c), 0
-    )
+    total_expr = expresion_total_ventas_centavos()
 
     grupos = (
         session.query(
@@ -174,7 +173,7 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
 
     for metodo, transacciones, total_num in grupos:
         cantidad_ventas += int(transacciones or 0)
-        monto = Decimal(int(total_num or 0)) / Decimal(100000)
+        monto = Decimal(int(total_num or 0)) / Decimal(100)
         if metodo == "efectivo":
             ventas_efectivo += monto
         elif metodo == "qr":
@@ -190,10 +189,7 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
         session.query(
             Venta.id,
             Venta.observacion,
-            func.coalesce(
-                func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
-                0,
-            ),
+            expresion_total_ventas_centavos(),
         )
         .select_from(Venta)
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
@@ -203,7 +199,7 @@ def obtener_resumen_caja(session: Session, sesion_caja_id: int) -> dict:
     )
 
     for _venta_id, observacion, total_num in filas_mixtas:
-        subtotal = Decimal(int(total_num or 0)) / Decimal(100000)
+        subtotal = Decimal(int(total_num or 0)) / Decimal(100)
         obs = observacion or ""
         # Desglosar observación: Pago Mixto: QR Bs XX.XX + Efectivo Bs YY.YY
         match = re.search(r"QR Bs\s*([\d\.]+)\s*\+\s*Efectivo Bs\s*([\d\.]+)", obs, re.IGNORECASE)

@@ -195,7 +195,7 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
                 .all()
             )
             total_ticket = sum((v.total_bs for v in ventas), Decimal("0.00"))
-            self.assertEqual(total_ticket, Decimal("53.83967"))
+            self.assertEqual(total_ticket, Decimal("53.84"))
 
             metricas, consultas = self._capturar_selects(
                 lambda: obtener_metricas_generales(s, self.inicio, self.fin)
@@ -203,20 +203,20 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             self.assertEqual(len(consultas), 1)
             self.assertEqual(metricas["total_ventas"], total_ticket)
             self.assertEqual(metricas["costo_total"], Decimal("28.3999"))
-            self.assertEqual(metricas["ganancia_estimada"], Decimal("25.43977"))
+            self.assertEqual(metricas["ganancia_estimada"], Decimal("25.4401"))
             self.assertEqual(metricas["cant_transacciones"], 5)
             self.assertEqual(metricas["unidades_vendidas"], Decimal("5.333"))
             self.assertEqual(
-                metricas["ticket_promedio"], Decimal("53.83967") / Decimal(5)
+                metricas["ticket_promedio"], Decimal("53.84") / Decimal(5)
             )
             self.assertEqual(
                 metricas["margen_porcentaje"],
-                Decimal("25.43977") / Decimal("53.83967") * Decimal("100.00"),
+                Decimal("25.4401") / Decimal("53.84") * Decimal("100.00"),
             )
 
             propias = obtener_metricas_generales(s, self.inicio, self.fin, self.u1_id)
             self.assertEqual(propias["cant_transacciones"], 2)
-            self.assertEqual(propias["total_ventas"], Decimal("28.83967"))
+            self.assertEqual(propias["total_ventas"], Decimal("28.84"))
             self.assertEqual(propias["unidades_vendidas"], Decimal("2.833"))
             self.assertEqual(propias["costo_total"], Decimal("10.8999"))
 
@@ -231,13 +231,13 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             )
             self.assertEqual(len(consultas), 1)
             self.assertEqual(mismo_dia, [
-                {"label": "10:00", "total": Decimal("18.83967"), "cantidad": 1},
+                {"label": "10:00", "total": Decimal("18.84"), "cantidad": 1},
                 {"label": "11:00", "total": Decimal("20.00"), "cantidad": 1},
             ])
 
             varios_dias = obtener_ventas_cronologicas(s, self.inicio, self.fin)
             self.assertEqual(varios_dias, [
-                {"label": "10/03", "total": Decimal("38.83967"), "cantidad": 2},
+                {"label": "10/03", "total": Decimal("38.84"), "cantidad": 2},
                 {"label": "11/03", "total": Decimal("15.00"), "cantidad": 3},
             ])
 
@@ -259,13 +259,13 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             self.assertEqual(arroz["ganancia"], Decimal("15.51"))
 
             self.assertEqual(fideo["cantidad"], Decimal("1.333"))
-            self.assertEqual(fideo["total"], Decimal("10.32967"))
+            self.assertEqual(fideo["total"], Decimal("10.33"))
             self.assertEqual(fideo["costo"], Decimal("0.3999"))
-            self.assertEqual(fideo["ganancia"], Decimal("9.92977"))
+            self.assertEqual(fideo["ganancia"], Decimal("9.9301"))
 
             self.assertEqual(
                 sum((p["total"] for p in top), Decimal("0.00")),
-                Decimal("53.83967"),
+                Decimal("53.84"),
             )
             solo_uno = obtener_top_productos(
                 s, self.inicio, self.fin, limite=1, usuario_id=self.u1_id
@@ -283,7 +283,7 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             self.assertEqual(len(consultas), 2)
             por_metodo = {p["metodo"]: p for p in pagos}
             self.assertEqual(
-                por_metodo["efectivo"]["monto"], Decimal("28.33967")
+                por_metodo["efectivo"]["monto"], Decimal("28.34")
             )
             self.assertEqual(por_metodo["efectivo"]["transacciones"], 3)
             self.assertEqual(por_metodo["qr"]["monto"], Decimal("25.50"))
@@ -294,11 +294,11 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             self.assertEqual(por_metodo["otros"]["transacciones"], 0)
             self.assertEqual(
                 por_metodo["efectivo"]["porcentaje"],
-                Decimal("28.33967") / Decimal("53.83967") * Decimal("100"),
+                Decimal("28.34") / Decimal("53.84") * Decimal("100"),
             )
             self.assertEqual(
                 por_metodo["qr"]["porcentaje"],
-                Decimal("25.50") / Decimal("53.83967") * Decimal("100"),
+                Decimal("25.50") / Decimal("53.84") * Decimal("100"),
             )
 
     def test_rendimiento_cajeros_sql(self):
@@ -312,21 +312,21 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             ana, beto = cajeros
             self.assertEqual(ana["nombre"], "Ana Cajera")
             self.assertEqual(ana["username"], "ana")
-            self.assertEqual(ana["total"], Decimal("28.83967"))
+            self.assertEqual(ana["total"], Decimal("28.84"))
             self.assertEqual(ana["transacciones"], 2)
             self.assertEqual(
-                ana["ticket_promedio"], Decimal("28.83967") / Decimal(2)
+                ana["ticket_promedio"], Decimal("28.84") / Decimal(2)
             )
             self.assertEqual(
                 ana["porcentaje"],
-                Decimal("28.83967") / Decimal("53.83967") * Decimal("100"),
+                Decimal("28.84") / Decimal("53.84") * Decimal("100"),
             )
             self.assertEqual(beto["total"], Decimal("25.00"))
             self.assertEqual(beto["transacciones"], 3)
             self.assertEqual(beto["ticket_promedio"], Decimal("25.00") / Decimal(3))
             self.assertEqual(
                 beto["porcentaje"],
-                Decimal("25.00") / Decimal("53.83967") * Decimal("100"),
+                Decimal("25.00") / Decimal("53.84") * Decimal("100"),
             )
 
     def test_resumen_caja_sql_con_mixtos_y_misma_clasificacion(self):
@@ -336,13 +336,13 @@ class ReportesAgregacionSQLTest(unittest.TestCase):
             )
             self.assertEqual(len(consultas), 3)
             self.assertEqual(resumen["base_inicial"], Decimal("100.00"))
-            self.assertEqual(resumen["ventas_efectivo"], Decimal("28.33967"))
+            self.assertEqual(resumen["ventas_efectivo"], Decimal("28.34"))
             self.assertEqual(resumen["ventas_qr"], Decimal("25.50"))
             self.assertEqual(resumen["ventas_tarjeta"], Decimal("0.00"))
             self.assertEqual(resumen["ventas_otros"], Decimal("0.00"))
-            self.assertEqual(resumen["total_ventas"], Decimal("53.83967"))
+            self.assertEqual(resumen["total_ventas"], Decimal("53.84"))
             self.assertEqual(
-                resumen["total_efectivo_esperado"], Decimal("128.33967")
+                resumen["total_efectivo_esperado"], Decimal("128.34")
             )
             self.assertEqual(resumen["cantidad_ventas"], 5)
             self.assertEqual(resumen["usuario_nombre"], "Ana Cajera")

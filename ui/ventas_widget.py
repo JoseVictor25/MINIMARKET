@@ -26,6 +26,7 @@ from services.venta_service import (
     PermisoDenegadoError,
     VentaNoEditableError,
 )
+from services.reporte_service import expresion_total_ventas_centavos
 from services.ticket_service import generar_ticket_pdf, construir_layout_ticket
 from services.print_service import imprimir_layout
 from services.export_service import exportar_ventas_excel, exportar_ventas_pdf
@@ -805,14 +806,12 @@ class VentasWidget(QWidget):
         cant_anuladas = total - cant_completadas
 
         total_num = self.session.query(
-            func.coalesce(
-                func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c), 0
-            )
+            expresion_total_ventas_centavos()
         ).select_from(DetalleVenta).join(
             base, base.c.id == DetalleVenta.venta_id
         ).filter(base.c.estado == Venta.ESTADO_COMPLETADA).scalar()
-        # Enteros (milésimas × centavos) divididos una sola vez a Bolivianos.
-        total_facturado = Decimal(int(total_num or 0)) / Decimal(100000)
+        # Subtotal redondeado por línea, en centavos, dividido una sola vez.
+        total_facturado = Decimal(int(total_num or 0)) / Decimal(100)
 
         self._total_registros = total
         total_paginas = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)

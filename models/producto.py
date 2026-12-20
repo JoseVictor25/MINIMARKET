@@ -16,10 +16,10 @@ UNIDADES_CON_FRACCION = frozenset({"KG", "GR", "LT", "ML"})
 
 
 def _a_centavos(valor: Decimal | float | str | None) -> int:
-    """Convierte Bs a centavos enteros."""
+    """Convierte Bs a centavos enteros con redondeo ROUND_HALF_UP."""
     if valor is None:
         return 0
-    return int(Decimal(str(valor)) * 100)
+    return int((Decimal(str(valor)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
 
 
 def _de_centavos(centavos: int | None) -> Decimal:
@@ -109,7 +109,9 @@ class Producto(Base):
 
     @stock_actual.setter
     def stock_actual(self, valor):
-        self._stock_actual_m = int(Decimal(str(valor)) * 1000)
+        self._stock_actual_m = int(
+            (Decimal(str(valor)) * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
 
     @property
     def stock_minimo(self) -> Decimal:
@@ -117,7 +119,9 @@ class Producto(Base):
 
     @stock_minimo.setter
     def stock_minimo(self, valor):
-        self._stock_minimo_m = int(Decimal(str(valor)) * 1000)
+        self._stock_minimo_m = int(
+            (Decimal(str(valor)) * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
 
     @property
     def stock_bajo(self) -> bool:

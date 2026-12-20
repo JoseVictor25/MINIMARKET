@@ -82,13 +82,14 @@ class AutocompletadoPOSBaseTest(unittest.TestCase):
             s.close()
 
     def _crear_producto(self, codigo: str, descripcion: str, stock: str = "10",
-                        activo: bool = True, precio_venta_c: int = 1000) -> int:
+                        activo: bool = True, precio_venta_c: int = 1000,
+                        unidad_medida: str = "UN") -> int:
         s = self.Session()
         try:
             p = Producto(
                 codigo_barras=codigo,
                 descripcion=descripcion,
-                unidad_medida="UN",
+                unidad_medida=unidad_medida,
                 _precio_compra_c=500,
                 _precio_venta_c=precio_venta_c,
                 _stock_actual_m=int(Decimal(stock) * 1000),
@@ -260,6 +261,39 @@ class AutocompletadoPOSSQLTest(AutocompletadoPOSBaseTest):
             while pos.input_barcode.text() and time.monotonic() - inicio < 2.0:
                 QTest.qWait(10)
             self.assertEqual(pos.input_barcode.text(), "")
+        finally:
+            pos.close()
+
+    def test_stock_fraccionario_en_completer_y_redondeo_de_subtotal(self):
+        self._crear_producto(
+            "KG001", "Queso fresco", stock="1.25",
+            precio_venta_c=99, unidad_medida="KG",
+        )
+        self._crear_producto("UN001", "Galleta", stock="5")
+
+        pos = self._pos()
+        try:
+            self._buscar(pos, "Queso")
+            self.assertEqual(pos._completer_model.rowCount(), 1)
+            self.assertIn(
+                "Stock: 1.25 KG", pos._completer_model.item(0).text()
+            )
+
+            pos.input_barcode.setText("0.333*KG001")
+            pos._agregar_por_barcode()
+            self.assertEqual(len(pos._items), 1)
+            self.assertEqual(pos._items[0]["cantidad"], Decimal("0.333"))
+            self.assertIn("0.333", pos.lbl_items_count.text())
+            # 0.333 × 0.99 = 0.32967 -> subtotal redondeado a 0.33
+            self.assertEqual(pos._total_actual, Decimal("0.33"))
+            self.assertEqual(pos.tabla.item(0, 6).text(), "0.33")
+
+            # Un producto UN rechaza cantidades fraccionarias en el POS.
+            with patch("ui.pos_widget.QMessageBox.warning") as warn:
+                pos.input_barcode.setText("1.5*UN001")
+                pos._agregar_por_barcode()
+            self.assertTrue(warn.called)
+            self.assertEqual(len(pos._items), 1)
         finally:
             pos.close()
 

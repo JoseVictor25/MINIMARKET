@@ -21,7 +21,7 @@ from PyQt5.QtWidgets import (
     QCompleter, QSizePolicy, QInputDialog, QToolButton, QCheckBox,
 )
 
-from sqlalchemy import String, cast, func, or_
+from sqlalchemy import Integer, String, cast, func, or_
 from sqlalchemy.orm import joinedload
 
 from database import SessionLocal
@@ -1938,7 +1938,13 @@ class ComprasWidget(QWidget):
             func.coalesce(
                 func.sum(func.coalesce(
                     DetalleCompra._total_linea_c * 1000,
-                    DetalleCompra._cantidad_m * DetalleCompra._precio_unitario_c,
+                    cast(
+                        (
+                            DetalleCompra._cantidad_m * DetalleCompra._precio_unitario_c
+                            + 500
+                        ) / 1000,
+                        Integer,
+                    ) * 1000,
                     0,
                 )),
                 0,

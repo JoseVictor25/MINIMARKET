@@ -11,7 +11,7 @@ La anulación revierte el stock y marca la venta como anulada.
 from __future__ import annotations
 
 from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
@@ -139,7 +139,7 @@ def registrar_venta(
                 f"El producto '{getattr(prod, 'descripcion', '')}' está inactivo "
                 "y no se puede vender."
             )
-        cant, cant_m = validar_cantidad_positiva(item.get("cantidad"))
+        cant, cant_m = validar_cantidad_positiva(item.get("cantidad"), producto=prod)
         items_validados.append((prod, cant, cant_m))
 
     # Comprobación previa para dar un error temprano en el caso normal.
@@ -318,7 +318,11 @@ def anular_venta(
 
     # Revertir stock de forma atómica
     for detalle in venta.detalles:
-        cantidad_m = int(detalle.cantidad * 1000)
+        cantidad_m = int(
+            (detalle.cantidad * Decimal("1000")).quantize(
+                Decimal("1"), rounding=ROUND_HALF_UP
+            )
+        )
         if not agregar_stock_atomico(session, detalle.producto_id, cantidad_m):
             raise VentaNoEditableError(
                 "No se encontró un producto de la venta para revertir el stock."

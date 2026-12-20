@@ -6,11 +6,11 @@ from __future__ import annotations
 import csv
 import re
 from datetime import datetime, date, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from sqlalchemy import func
+from sqlalchemy import cast, func, Integer
 from sqlalchemy.orm import Session, joinedload
 from reportlab.lib.pagesizes import A4
 from reportlab.lib import colors
@@ -49,8 +49,40 @@ def _monto_desde_entero(valor: int | None) -> Decimal:
     return Decimal(int(valor or 0)) / _DENOMINADOR_MONTOS
 
 
+def _monto_desde_centavos(valor: int | None) -> Decimal:
+    return Decimal(int(valor or 0)) / Decimal(100)
+
+
 def _cantidad_desde_entero(valor: int | None) -> Decimal:
     return Decimal(int(valor or 0)) / _DENOMINADOR_CANTIDADES
+
+
+def expresion_subtotal_venta_centavos():
+    """Subtotal de una línea de venta en centavos con redondeo half-up entero.
+
+    cantidad_m × precio_c está en unidades de 1/100000 Bs. Para redondear a
+    centavos de forma half-up se suma 500, se divide entre 1000 y se trunca a
+    entero (los importes son positivos).
+    """
+    return cast(
+        (DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c + 500) / 1000,
+        Integer,
+    )
+
+
+def expresion_total_ventas_centavos():
+    """Suma de subtotales redondeados de líneas de venta, en centavos."""
+    return func.coalesce(func.sum(expresion_subtotal_venta_centavos()), 0)
+
+
+def formatear_cantidad(valor) -> str:
+    """Formatea una cantidad con hasta 3 decimales, sin ceros sobrantes."""
+    numero = Decimal(str(valor or 0)).quantize(
+        Decimal("0.001"), rounding=ROUND_HALF_UP
+    )
+    if numero == numero.to_integral_value():
+        return str(int(numero))
+    return f"{numero:.3f}".rstrip("0").rstrip(".")
 
 
 def _costo_unitario_expr():
@@ -91,10 +123,7 @@ def obtener_metricas_generales(
             fecha_fin,
             usuario_id,
             columnas=[
-                func.coalesce(
-                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
-                    0,
-                ),
+                expresion_total_ventas_centavos(),
                 func.coalesce(
                     func.sum(DetalleVenta._cantidad_m * _costo_unitario_expr()),
                     0,
@@ -109,7 +138,7 @@ def obtener_metricas_generales(
         .one()
     )
 
-    total_ventas = _monto_desde_entero(total_num)
+    total_ventas = _monto_desde_centavos(total_num)
     costo_total = _monto_desde_entero(costo_num)
     unidades_vendidas = _cantidad_desde_entero(unidades_m)
     cant_transacciones = int(cant_transacciones or 0)
@@ -153,10 +182,7 @@ def obtener_ventas_cronologicas(
             columnas=[
                 clave_expr.label("clave"),
                 func.count(func.distinct(Venta.id)),
-                func.coalesce(
-                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
-                    0,
-                ),
+                expresion_total_ventas_centavos(),
             ],
         )
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
@@ -168,7 +194,7 @@ def obtener_ventas_cronologicas(
     return [
         {
             "label": clave,
-            "total": _monto_desde_entero(total_num),
+            "total": _monto_desde_centavos(total_num),
             "cantidad": int(cantidad or 0),
         }
         for clave, cantidad, total_num in filas
@@ -183,7 +209,7 @@ def obtener_top_productos(
     usuario_id: int | None = None,
 ) -> list[dict]:
     """Retorna los productos con mayor recaudación y unidades vendidas en el período."""
-    total_expr = func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c)
+    total_expr = expresion_total_ventas_centavos()
     costo_expr = func.sum(DetalleVenta._cantidad_m * _costo_unitario_expr())
 
     filas = (
@@ -222,7 +248,7 @@ def obtener_top_productos(
         pid, codigo, descripcion, categoria, cant_m, total_num, costo_num,
         costo_aprox,
     ) in filas:
-        total = _monto_desde_entero(total_num)
+        total = _monto_desde_centavos(total_num)
         costo = _monto_desde_entero(costo_num)
         resultado.append({
             "producto_id": pid,
@@ -246,9 +272,7 @@ def obtener_desglose_metodos_pago(
 ) -> list[dict]:
     """Desglosa la recaudación total por método de pago real (desglosando pagos mixtos)."""
     metodo_expr = func.lower(func.coalesce(Venta.metodo_pago, ""))
-    total_expr = func.coalesce(
-        func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c), 0
-    )
+    total_expr = expresion_total_ventas_centavos()
     grupos = (
         _query_ventas_completadas(
             session,
@@ -277,7 +301,7 @@ def obtener_desglose_metodos_pago(
     for metodo, transacciones, total_num in grupos:
         total_general_num += int(total_num or 0)
         transacciones = int(transacciones or 0)
-        monto = _monto_desde_entero(total_num)
+        monto = _monto_desde_centavos(total_num)
 
         if metodo == "efectivo":
             totales["efectivo"]["monto"] += monto
@@ -303,10 +327,7 @@ def obtener_desglose_metodos_pago(
             columnas=[
                 Venta.id,
                 Venta.observacion,
-                func.coalesce(
-                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
-                    0,
-                ),
+                expresion_total_ventas_centavos(),
             ],
         )
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
@@ -316,7 +337,7 @@ def obtener_desglose_metodos_pago(
     )
 
     for _venta_id, observacion, total_num in filas_mixtas:
-        subt = _monto_desde_entero(total_num)
+        subt = _monto_desde_centavos(total_num)
         mqr, mef = _parse_mixto(observacion)
         if mqr > 0 or mef > 0:
             totales["qr"]["monto"] += mqr
@@ -326,7 +347,7 @@ def obtener_desglose_metodos_pago(
         totales["efectivo"]["transacciones"] += 1
         totales["qr"]["transacciones"] += 1
 
-    total_general = _monto_desde_entero(total_general_num)
+    total_general = _monto_desde_centavos(total_general_num)
     resultado = []
     for k, info in totales.items():
         m = info["monto"]
@@ -359,10 +380,7 @@ def obtener_rendimiento_cajeros(
                 Usuario.nombre_completo,
                 Usuario.username,
                 func.count(func.distinct(Venta.id)),
-                func.coalesce(
-                    func.sum(DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c),
-                    0,
-                ),
+                expresion_total_ventas_centavos(),
             ],
         )
         .outerjoin(DetalleVenta, DetalleVenta.venta_id == Venta.id)
@@ -372,11 +390,11 @@ def obtener_rendimiento_cajeros(
     )
 
     total_gral_num = sum(int(fila[4] or 0) for fila in filas)
-    total_gral = _monto_desde_entero(total_gral_num)
+    total_gral = _monto_desde_centavos(total_gral_num)
     lista = []
     for uid, nombre, username, transacciones_num, total_num in filas:
         transacciones = int(transacciones_num or 0)
-        total = _monto_desde_entero(total_num)
+        total = _monto_desde_centavos(total_num)
         lista.append({
             "usuario_id": uid,
             "nombre": nombre if nombre is not None else "Desconocido",
@@ -491,7 +509,7 @@ def generar_reporte_pdf(
             Paragraph(f"<font size=13 color='#15803d'><b>{CURRENCY} {metricas['total_ventas']:.2f}</b></font>", cell_norm),
             Paragraph(f"<font size=13 color='#2563eb'><b>{CURRENCY} {metricas['ganancia_estimada']:.2f}</b></font><br/><font size=7 color='#64748b'>Margen: {metricas['margen_porcentaje']:.1f}%</font>{nota_aprox}", cell_norm),
             Paragraph(f"<font size=13 color='#0f172a'><b>{CURRENCY} {metricas['ticket_promedio']:.2f}</b></font>", cell_norm),
-            Paragraph(f"<font size=13 color='#0f172a'><b>{metricas['cant_transacciones']} ventas</b></font><br/><font size=7 color='#64748b'>{metricas['unidades_vendidas']:.0f} unidades</font>", cell_norm),
+            Paragraph(f"<font size=13 color='#0f172a'><b>{metricas['cant_transacciones']} ventas</b></font><br/><font size=7 color='#64748b'>{formatear_cantidad(metricas['unidades_vendidas'])} unidades</font>", cell_norm),
         ],
     ]
     t_kpis = Table(kpi_data, colWidths=[45 * mm, 46 * mm, 45 * mm, 46 * mm])
@@ -552,7 +570,7 @@ def generar_reporte_pdf(
             Paragraph(pr["codigo"], cell_norm),
             Paragraph(pr["descripcion"][:28], cell_norm),
             Paragraph(pr["categoria"][:14], cell_norm),
-            Paragraph(f"{pr['cantidad']:.0f}", cell_right),
+            Paragraph(formatear_cantidad(pr['cantidad']), cell_right),
             Paragraph(f"{CURRENCY} {pr['total']:.2f}", cell_right),
             Paragraph(f"{CURRENCY} {pr['ganancia']:.2f}", cell_right),
         ])

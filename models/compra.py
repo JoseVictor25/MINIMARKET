@@ -48,7 +48,9 @@ class DetalleCompra(Base):
 
     @cantidad.setter
     def cantidad(self, valor):
-        self._cantidad_m = int(Decimal(str(valor)) * 1000)
+        self._cantidad_m = int(
+            (Decimal(str(valor)) * 1000).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
 
     @property
     def precio_unitario_bs(self) -> Decimal:
@@ -56,7 +58,9 @@ class DetalleCompra(Base):
 
     @precio_unitario_bs.setter
     def precio_unitario_bs(self, valor):
-        self._precio_unitario_c = int(Decimal(str(valor)) * 100)
+        self._precio_unitario_c = int(
+            (Decimal(str(valor)) * 100).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+        )
 
     @property
     def unidades_por_presentacion(self) -> int:
@@ -80,7 +84,9 @@ class DetalleCompra(Base):
         """Total de la línea en Bs; si no se guardó, se deriva de cantidad × precio."""
         if self._total_linea_c is not None:
             return Decimal(self._total_linea_c) / 100
-        return self.cantidad * self.precio_unitario_bs
+        return (self.cantidad * self.precio_unitario_bs).quantize(
+            Decimal("0.01"), rounding=ROUND_HALF_UP
+        )
 
     @total_linea_bs.setter
     def total_linea_bs(self, valor):

@@ -78,6 +78,8 @@ class StockEdicionAjusteTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_cambio_de_stock_pide_motivo_y_crea_ajuste(self):
+        self.prod.unidad_medida = "KG"
+        self.session.commit()
         dlg = ProductoDialog(self.session, self.prod, usuario=self.user)
         dlg.input_stock.setText("12.5")
 
@@ -100,6 +102,22 @@ class StockEdicionAjusteTest(unittest.TestCase):
         self.assertEqual(ajustes[0].cantidad, Decimal("2.5"))
         self.assertEqual(ajustes[0].motivo, "Conteo físico")
         self.assertEqual(ajustes[0].usuario_id, self.user.id)
+
+    def test_producto_un_rechaza_stock_fraccionario(self):
+        dlg = ProductoDialog(self.session, self.prod, usuario=self.user)
+        dlg.input_stock.setText("12.5")
+        with patch(
+            "ui.productos_widget.QMessageBox.warning",
+        ) as warn, patch("ui.productos_widget.QInputDialog.getText") as pedir_motivo:
+            dlg._guardar()
+
+        self.assertTrue(warn.called)
+        self.assertIn("no admite fracciones", warn.call_args[0][2])
+        pedir_motivo.assert_not_called()
+        self.assertNotEqual(dlg.result(), QDialog.Accepted)
+        self.session.refresh(self.prod)
+        self.assertEqual(self.prod.stock_actual, Decimal("10"))
+        self.assertEqual(self.session.query(AjusteInventario).count(), 0)
 
     def test_bajar_stock_crea_ajuste_de_salida(self):
         dlg = ProductoDialog(self.session, self.prod, usuario=self.user)

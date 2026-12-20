@@ -37,6 +37,10 @@ from models.usuario import Usuario
 from models.categoria import Categoria
 from models.venta import Venta, DetalleVenta
 from services.inventario_service import ajustar_stock, productos_con_stock_bajo
+from services.reporte_service import (
+    expresion_subtotal_venta_centavos,
+    formatear_cantidad,
+)
 from services.export_service import (
     exportar_productos_bajo_stock_excel,
     exportar_productos_bajo_stock_pdf,
@@ -99,8 +103,8 @@ def _calcular_ranking_ganancias_sql(session):
             Producto.descripcion.label("descripcion"),
             func.sum(DetalleVenta._cantidad_m).label("cant_m"),
             func.sum(
-                DetalleVenta._cantidad_m * DetalleVenta._precio_unitario_c
-            ).label("ingreso_x"),
+                expresion_subtotal_venta_centavos()
+            ).label("ingreso_c"),
             func.sum(
                 DetalleVenta._cantidad_m
                 * func.coalesce(
@@ -126,10 +130,10 @@ def _calcular_ranking_ganancias_sql(session):
     ranking = []
 
     for f in filas:
-        # cantidad_m está en milésimas y los precios en centavos:
-        # cantidad_m * precio_c / 100000 = monto en Bs.
+        # Las cantidades están en milésimas; los ingresos ya vienen en
+        # centavos con el subtotal de cada línea redondeado a 2 decimales.
         cant = Decimal(int(f.cant_m or 0)) / 1000
-        ingresos = Decimal(int(f.ingreso_x or 0)) / 100000
+        ingresos = Decimal(int(f.ingreso_c or 0)) / 100
         costo = Decimal(int(f.costo_x or 0)) / 100000
         ganancia = ingresos - costo
 

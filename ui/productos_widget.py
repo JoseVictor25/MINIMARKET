@@ -20,7 +20,7 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import joinedload
 
 from database import SessionLocal
-from models.producto import Producto
+from models.producto import Producto, UNIDADES_CON_FRACCION
 from models.presentacion import Presentacion, UNIDAD
 from models.categoria import Categoria
 from models.ajuste_inventario import AjusteInventario
@@ -1035,6 +1035,21 @@ class ProductoDialog(QDialog):
         except ValueError as e:
             QMessageBox.warning(self, "Error", str(e))
             return
+
+        unidad = (self.combo_um.currentText() or "").strip().upper() or "UN"
+        if unidad not in UNIDADES_CON_FRACCION:
+            for etiqueta, valor in (
+                ("El stock", val_st),
+                ("El stock mínimo", val_min),
+            ):
+                if valor != valor.quantize(Decimal("1")):
+                    QMessageBox.warning(
+                        self,
+                        "Error",
+                        f"{etiqueta} de un producto ({unidad}) no admite "
+                        "fracciones (solo enteros).",
+                    )
+                    return
 
         es_nuevo = self.producto is None
         stock_anterior = Decimal("0") if es_nuevo else Decimal(str(self.producto.stock_actual))

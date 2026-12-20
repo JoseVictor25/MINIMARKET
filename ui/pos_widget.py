@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import os
 import time
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 
 from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QModelIndex, QSize, QEvent, QPoint
@@ -35,6 +35,7 @@ from models.cliente import Cliente
 from models.usuario import Usuario
 from models.caja import SesionCaja
 from services.venta_service import registrar_venta, StockInsuficienteError
+from services.inventario_service import validar_cantidad_positiva
 from services.ticket_service import generar_ticket_pdf
 from services.caja_service import cajas_abiertas_usuario
 from services.archivo_service import resolver_ruta, guardar_comprobante_pago, guardar_qr_usuario
@@ -44,6 +45,16 @@ from ui.qr_dialog import GestionQRDialog, VisualizadorImagenDialog
 from config import CURRENCY, APP_NAME, QR_DIR, PAGE_SIZE
 from ui.styles import PALETTE, normalizar_botones, configurar_boton, igualar_fila
 from services.barcode_service import normalizar_codigo_barras
+
+
+def _formatear_cantidad(valor) -> str:
+    """Formatea cantidades con hasta 3 decimales, sin ceros sobrantes."""
+    numero = Decimal(str(valor or 0)).quantize(
+        Decimal("0.001"), rounding=ROUND_HALF_UP
+    )
+    if numero == numero.to_integral_value():
+        return str(int(numero))
+    return f"{numero:.3f}".rstrip("0").rstrip(".")
 
 
 # ── Constantes de columnas de la tabla de venta ──────────────────────────────
@@ -220,7 +231,7 @@ class BuscarProductoDialog(QDialog):
             self.tabla.setItem(i, 1, QTableWidgetItem(p.descripcion))
 
             st = p.stock_actual
-            st_txt = str(int(st)) if st == int(st) else f"{st:.3f}".rstrip('0').rstrip('.')
+            st_txt = _formatear_cantidad(st)
             if st <= Decimal("0"):
                 stock_it = QTableWidgetItem(f"🔴 AGOTADO (0 {p.unidad_medida})")
                 stock_it.setForeground(QColor(PALETTE["danger"]))
@@ -3019,7 +3030,7 @@ class POSWidget(QWidget):
     def _poblar_completer(self, productos: list[Producto]):
         self._completer_model.clear()
         for p in productos:
-            stock_txt = f"{p.stock_actual:.0f} {p.unidad_medida}"
+            stock_txt = f"{_formatear_cantidad(p.stock_actual)} {p.unidad_medida}"
             texto = (
                 f"{p.descripcion}   —   {CURRENCY} {p.precio_venta_bs:.2f}"
                 f"   (Stock: {stock_txt})   [{p.codigo_barras}]"
@@ -3176,11 +3187,25 @@ class POSWidget(QWidget):
         self._restaurar_foco_barcode()
 
     def _agregar_producto(self, producto: Producto, cantidad: Decimal = Decimal("1")):
+        try:
+            cantidad, _ = validar_cantidad_positiva(cantidad, producto=producto)
+        except ValueError as e:
+            QMessageBox.warning(self, "Cantidad no válida", str(e))
+            self._set_status(f"⚠ {e}", "danger")
+            return
+
         nueva_cant = cantidad
         for item in self._items:
             if item["producto"].id == producto.id:
-                item["cantidad"] += cantidad
-                nueva_cant = item["cantidad"]
+                try:
+                    nueva_cant, _ = validar_cantidad_positiva(
+                        item["cantidad"] + cantidad, producto=producto
+                    )
+                except ValueError as e:
+                    QMessageBox.warning(self, "Cantidad no válida", str(e))
+                    self._set_status(f"⚠ {e}", "danger")
+                    return
+                item["cantidad"] = nueva_cant
                 break
         else:
             self._items.append({"producto": producto, "cantidad": cantidad})
@@ -3190,7 +3215,7 @@ class POSWidget(QWidget):
 
         # Aviso sobre el stock del producto
         st = producto.stock_actual
-        st_txt = str(int(st)) if st == int(st) else f"{st:.3f}".rstrip('0').rstrip('.')
+        st_txt = _formatear_cantidad(st)
         if st <= Decimal("0"):
             self._set_status(f"⚠ ALERTA: '{producto.descripcion}' está AGOTADO en inventario.", "danger")
         elif nueva_cant > st:
@@ -3202,12 +3227,18 @@ class POSWidget(QWidget):
 
     def _cambiar_cantidad_item(self, index: int, delta: Decimal):
         if 0 <= index < len(self._items):
+            producto = self._items[index]["producto"]
             nueva = self._items[index]["cantidad"] + delta
             if nueva <= Decimal("0"):
                 self._eliminar_item(index)
             else:
-                self._items[index]["cantidad"] = nueva
-                self._refrescar_tabla()
+                try:
+                    nueva, _ = validar_cantidad_positiva(nueva, producto=producto)
+                except ValueError as e:
+                    self._set_status(f"⚠ {e}", "warning")
+                else:
+                    self._items[index]["cantidad"] = nueva
+                    self._refrescar_tabla()
         self._restaurar_foco_barcode()
 
     def _eliminar_item(self, index: int):
@@ -3245,7 +3276,9 @@ class POSWidget(QWidget):
         for i, item in enumerate(self._items):
             prod: Producto = item["producto"]
             cant: Decimal = item["cantidad"]
-            subtotal = cant * prod.precio_venta_bs
+            subtotal = (cant * prod.precio_venta_bs).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP
+            )
             total += subtotal
 
             self.tabla.setRowHeight(i, 48)
@@ -3326,7 +3359,7 @@ class POSWidget(QWidget):
             btn_minus.clicked.connect(lambda _, idx=i: self._cambiar_cantidad_item(idx, Decimal("-1")))
             pill_lay.addWidget(btn_minus, 0, Qt.AlignCenter)
 
-            cant_txt = str(int(cant) if cant == int(cant) else f"{cant:.3f}")
+            cant_txt = _formatear_cantidad(cant)
             cant_label = QLabel(cant_txt)
             cant_label.setAlignment(Qt.AlignCenter)
             cant_label.setFixedHeight(26)
@@ -3440,7 +3473,9 @@ class POSWidget(QWidget):
             self.btn_cobrar.setEnabled(False)
             self.btn_cobrar.setText("COBRAR")
         else:
-            self.lbl_items_count.setText(f"{n} producto(s)  ·  {unidades:.0f} unid.")
+            self.lbl_items_count.setText(
+                f"{n} producto(s)  ·  {_formatear_cantidad(unidades)} unid."
+            )
             self.btn_cobrar.setEnabled(True)
             self.btn_cobrar.setText("COBRAR")
 
@@ -3449,7 +3484,7 @@ class POSWidget(QWidget):
         for item in reversed(self._items[-4:]):
             p = item["producto"]
             c = item["cantidad"]
-            c_txt = str(int(c) if c == int(c) else c)
+            c_txt = _formatear_cantidad(c)
             self.lista_resumen.addItem(f"• {p.descripcion[:22]}  ×{c_txt}")
 
         self.tabla.blockSignals(False)
