@@ -321,6 +321,20 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
     return filepath
 
 
+# Layout del reporte PDF de compras: encabezados cortos y anchos que evitan
+# que ReportLab parta palabras a mitad (encabezados y estados).
+_ENCABEZADOS_COMPRAS_PDF = (
+    "ID", "N° Factura", "Proveedor", "Fecha y hora", "Producto",
+    "Presentación", "Cant.", "Unid. stock", f"P. present. ({CURRENCY})",
+    f"Costo unit. ({CURRENCY})", f"Total línea ({CURRENCY})", "Estado",
+)
+_ANCHOS_COMPRAS_PDF_MM = (
+    11, 17, 34, 25, 36, 22, 13, 18, 23, 23, 23, 24,
+)
+_PADDING_HORIZONTAL_COMPRAS_PDF = 4
+_FUENTE_TABLA_COMPRAS_PDF = 7.5
+
+
 def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: str = "") -> str:
     """Genera un archivo PDF profesional (.pdf) en orientación apaisada para Compras."""
     filas = _filas_reporte_compras(compras)
@@ -355,7 +369,7 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
         "THStyle",
         parent=styles["Normal"],
         fontName="Helvetica-Bold",
-        fontSize=7.5,
+        fontSize=_FUENTE_TABLA_COMPRAS_PDF,
         leading=9,
         textColor=colors.white,
         alignment=1,  # Centro
@@ -364,7 +378,7 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
         "TDStyle",
         parent=styles["Normal"],
         fontName="Helvetica",
-        fontSize=7.5,
+        fontSize=_FUENTE_TABLA_COMPRAS_PDF,
         leading=9,
         textColor=colors.HexColor("#1e293b"),
     )
@@ -422,12 +436,7 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
     elements.append(Spacer(1, 5 * mm))
 
     # ── Tabla de Compras (una fila por línea, con presentación y unidades) ────
-    encabezados = [
-        "ID Compra", "N° Factura", "Proveedor", "Fecha y Hora", "Producto",
-        "Presentación", "Cant.", "Unidades al stock", f"P. Present. ({CURRENCY})",
-        f"Costo unit. ({CURRENCY})", f"Total línea ({CURRENCY})", "Estado",
-    ]
-    table_rows = [[Paragraph(f"<b>{_texto_pdf(h)}</b>", th_style) for h in encabezados]]
+    table_rows = [[Paragraph(f"<b>{_texto_pdf(h)}</b>", th_style) for h in _ENCABEZADOS_COMPRAS_PDF]]
 
     for r in filas:
         table_rows.append([
@@ -452,7 +461,7 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
         "",
     ])
 
-    col_widths = [11 * mm, 24 * mm, 42 * mm, 25 * mm, 48 * mm, 24 * mm, 11 * mm, 14 * mm, 20 * mm, 18 * mm, 18 * mm, 14 * mm]
+    col_widths = [w * mm for w in _ANCHOS_COMPRAS_PDF_MM]
     t_data = Table(table_rows, colWidths=col_widths, repeatRows=1)
     t_style = [
         ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor("#0f172a")),
@@ -461,6 +470,8 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
         ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
         ('TOPPADDING', (0, 0), (-1, -1), 3),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+        ('LEFTPADDING', (0, 0), (-1, -1), _PADDING_HORIZONTAL_COMPRAS_PDF),
+        ('RIGHTPADDING', (0, 0), (-1, -1), _PADDING_HORIZONTAL_COMPRAS_PDF),
         ('SPAN', (0, -1), (9, -1)),
         ('BACKGROUND', (0, -1), (-1, -1), colors.HexColor("#f1f5f9")),
         ('LINEABOVE', (0, -1), (-1, -1), 1, colors.HexColor("#0f172a")),

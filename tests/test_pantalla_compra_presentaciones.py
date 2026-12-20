@@ -574,3 +574,34 @@ def test_tabla_presentaciones_boton_quitar_dentro_de_la_celda(entorno):
             assert celda.contains(rect_btn)
     finally:
         dlg.close()
+
+
+def test_pdf_compras_encabezados_y_estados_no_se_parten_a_mitad_de_palabra():
+    """Cada palabra de encabezado y cada estado caben en su columna sin cortes."""
+    from reportlab.lib.units import mm
+    from reportlab.pdfbase.pdfmetrics import stringWidth
+    from services import export_service
+
+    encabezados = export_service._ENCABEZADOS_COMPRAS_PDF
+    anchos_mm = export_service._ANCHOS_COMPRAS_PDF_MM
+    fuente = export_service._FUENTE_TABLA_COMPRAS_PDF
+    padding = 2 * export_service._PADDING_HORIZONTAL_COMPRAS_PDF
+
+    assert len(encabezados) == len(anchos_mm) == 12
+    # La tabla debe caber en el ancho útil de una A4 horizontal (297 - 2×14 mm).
+    assert sum(anchos_mm) * mm <= (297 - 28) * mm + 0.01
+
+    for encabezado, ancho_mm in zip(encabezados, anchos_mm):
+        ancho_col = ancho_mm * mm
+        assert stringWidth(encabezado, "Helvetica-Bold", fuente) + padding <= ancho_col + 0.01
+        for palabra in encabezado.split():
+            assert stringWidth(palabra, "Helvetica-Bold", fuente) + padding <= ancho_col + 0.01, (
+                f"La palabra '{palabra}' del encabezado '{encabezado}' no cabe en {ancho_mm} mm"
+            )
+
+    idx_estado = encabezados.index("Estado")
+    ancho_estado = anchos_mm[idx_estado] * mm
+    for estado in ("COMPLETADA", "ANULADA"):
+        assert stringWidth(estado, "Helvetica", fuente) + padding <= ancho_estado + 0.01, (
+            f"El estado {estado} no cabe en la columna Estado"
+        )
