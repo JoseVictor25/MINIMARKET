@@ -17,7 +17,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt5.QtCore import Qt
 from PyQt5.QtTest import QTest
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QDialog
 from sqlalchemy import create_engine, event
 from sqlalchemy.orm import sessionmaker
 
@@ -296,6 +296,111 @@ class AutocompletadoPOSSQLTest(AutocompletadoPOSBaseTest):
             self.assertEqual(len(pos._items), 1)
         finally:
             pos.close()
+
+
+class EscaneoAmbiguoPOS16Test(AutocompletadoPOSBaseTest):
+    """Punto 16: un código inexistente no agrega solo el primer producto coincidente."""
+
+    def test_varias_coincidencias_muestra_lista_y_respeta_rechazo_o_eleccion(self):
+        id_coca = self._crear_producto("111", "Coca Cola", stock="10")
+        id_zero = self._crear_producto("222", "Coca Zero", stock="5")
+        self._crear_producto("333", "Coca Light", stock="3", activo=False)
+
+        pos = self._pos()
+        try:
+            from ui import pos_widget as modulo
+            with patch.object(modulo, "SeleccionarProductoEscaneadoDialog") as dlg_cls:
+                dlg_cls.return_value.exec.return_value = QDialog.Rejected
+                pos.input_barcode.setText("Coca")
+                pos._agregar_por_barcode()
+
+                self.assertTrue(dlg_cls.called)
+                coincidencias = dlg_cls.call_args[0][0]
+                self.assertEqual([p.id for p in coincidencias], [id_coca, id_zero])
+                self.assertEqual(dlg_cls.call_args[0][1], "Coca")
+                self.assertEqual(len(pos._items), 0)
+                self.assertEqual(pos.input_barcode.text(), "")
+                self.assertIn("cancelado", pos.lbl_status.text().lower())
+
+                # Si el cajero elige un producto de la lista, se agrega ese.
+                dlg_cls.reset_mock()
+                dlg_cls.return_value.exec.return_value = QDialog.Accepted
+                dlg_cls.return_value.producto_seleccionado = pos.session.get(Producto, id_zero)
+                pos.input_barcode.setText("Coca")
+                pos._agregar_por_barcode()
+
+                self.assertEqual(len(pos._items), 1)
+                self.assertEqual(pos._items[0]["producto"].id, id_zero)
+                self.assertEqual(pos.input_barcode.text(), "")
+        finally:
+            pos.close()
+
+    def test_una_sola_coincidencia_tampoco_se_agrega_sin_confirmar(self):
+        id_galleta = self._crear_producto("333", "Galleta de Soda", stock="8")
+        pos = self._pos()
+        try:
+            from ui import pos_widget as modulo
+            with patch.object(modulo, "SeleccionarProductoEscaneadoDialog") as dlg_cls:
+                dlg_cls.return_value.exec.return_value = QDialog.Rejected
+                pos.input_barcode.setText("Galleta")
+                pos._agregar_por_barcode()
+                self.assertTrue(dlg_cls.called)
+                self.assertEqual([p.id for p in dlg_cls.call_args[0][0]], [id_galleta])
+                self.assertEqual(len(pos._items), 0)
+
+            with patch.object(modulo, "SeleccionarProductoEscaneadoDialog") as dlg_cls:
+                dlg_cls.return_value.exec.return_value = QDialog.Accepted
+                dlg_cls.return_value.producto_seleccionado = pos.session.get(Producto, id_galleta)
+                pos.input_barcode.setText("Galleta")
+                pos._agregar_por_barcode()
+                self.assertEqual(len(pos._items), 1)
+                self.assertEqual(pos._items[0]["producto"].id, id_galleta)
+        finally:
+            pos.close()
+
+    def test_codigo_exacto_tiene_prioridad_sobre_coincidencias_de_descripcion(self):
+        id_exacto = self._crear_producto("555", "Producto 555", stock="4")
+        self._crear_producto("999", "Otra cosa 555", stock="4")
+        pos = self._pos()
+        try:
+            from ui import pos_widget as modulo
+            with patch.object(modulo, "SeleccionarProductoEscaneadoDialog") as dlg_cls:
+                pos.input_barcode.setText("555")
+                pos._agregar_por_barcode()
+                self.assertFalse(dlg_cls.called)
+                self.assertEqual(len(pos._items), 1)
+                self.assertEqual(pos._items[0]["producto"].id, id_exacto)
+        finally:
+            pos.close()
+
+    def test_dialogo_de_coincidencias_muestra_datos_y_devuelve_el_elegido(self):
+        self._crear_producto("111", "Coca Cola", stock="10")
+        id_zero = self._crear_producto("222", "Coca Zero", stock="2.5", unidad_medida="LT")
+
+        from ui.pos_widget import SeleccionarProductoEscaneadoDialog
+        s = self.Session()
+        try:
+            productos = s.query(Producto).order_by(Producto.descripcion).all()
+            dlg = SeleccionarProductoEscaneadoDialog(productos, "Coca")
+            dlg.show()
+            _app.processEvents()
+            try:
+                self.assertEqual(dlg.tabla.rowCount(), 2)
+                self.assertEqual(dlg.tabla.item(0, 0).text(), "111")
+                self.assertEqual(dlg.tabla.item(0, 1).text(), "Coca Cola")
+                self.assertIn("10", dlg.tabla.item(0, 2).text())
+                self.assertEqual(dlg.tabla.item(0, 3).text(), "10.00")
+                self.assertIn("2.5 LT", dlg.tabla.item(1, 2).text())
+
+                dlg.tabla.selectRow(1)
+                dlg._confirmar()
+                self.assertIsNotNone(dlg.producto_seleccionado)
+                self.assertEqual(dlg.producto_seleccionado.id, id_zero)
+                self.assertEqual(dlg.result(), QDialog.Accepted)
+            finally:
+                dlg.close()
+        finally:
+            s.close()
 
 
 if __name__ == "__main__":

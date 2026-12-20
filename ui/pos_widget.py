@@ -280,6 +280,98 @@ class BuscarProductoDialog(QDialog):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
+#  DIÁLOGO DE SELECCIÓN PARA CÓDIGO ESCANEADO NO REGISTRADO (#16)
+# ══════════════════════════════════════════════════════════════════════════════
+
+class SeleccionarProductoEscaneadoDialog(QDialog):
+    """Lista de productos que coinciden con un código escaneado no registrado.
+
+    El cajero elige el producto correcto o cancela; nunca se agrega solo el
+    primer producto cuya descripción contenga el código.
+    """
+
+    def __init__(self, productos, codigo: str, parent=None):
+        super().__init__(parent)
+        self._productos = list(productos)
+        self.producto_seleccionado: Producto | None = None
+        self.setWindowTitle("Productos coincidentes")
+        self.setMinimumSize(620, 320)
+        self._build_ui(codigo)
+        normalizar_botones(self)
+
+    def _build_ui(self, codigo: str):
+        lay = QVBoxLayout(self)
+        lay.setSpacing(10)
+        lay.setContentsMargins(18, 16, 18, 16)
+
+        lbl = QLabel(
+            f"El código «{codigo}» no está registrado como código de barras.\n"
+            "Estos productos coinciden con la búsqueda. Elija uno para agregarlo "
+            "o cancele el escaneo:"
+        )
+        lbl.setWordWrap(True)
+        lbl.setStyleSheet(f"font-size: 13px; font-weight: bold; color: {PALETTE['text_primary']};")
+        lay.addWidget(lbl)
+
+        self.tabla = QTableWidget(0, 4)
+        self.tabla.setHorizontalHeaderLabels([
+            "Código", "Descripción", "Stock", f"Precio ({CURRENCY})",
+        ])
+        self.tabla.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
+        self.tabla.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.tabla.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.tabla.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.tabla.verticalHeader().setVisible(False)
+        self.tabla.setAlternatingRowColors(True)
+        self.tabla.doubleClicked.connect(lambda _idx: self._confirmar())
+        self._llenar_tabla()
+        lay.addWidget(self.tabla)
+
+        btn_box = QHBoxLayout()
+        btn_box.addStretch()
+        self.btn_cancelar = QPushButton("Cancelar")
+        self.btn_cancelar.clicked.connect(self.reject)
+        btn_box.addWidget(self.btn_cancelar)
+        self.btn_agregar = QPushButton("✓ Agregar seleccionado")
+        self.btn_agregar.setObjectName("btn_primary")
+        self.btn_agregar.setDefault(True)
+        self.btn_agregar.clicked.connect(self._confirmar)
+        btn_box.addWidget(self.btn_agregar)
+        lay.addLayout(btn_box)
+
+        if self._productos:
+            self.tabla.selectRow(0)
+        self.tabla.setFocus()
+
+    def _llenar_tabla(self):
+        self.tabla.setRowCount(len(self._productos))
+        for i, p in enumerate(self._productos):
+            it_cod = QTableWidgetItem(str(p.codigo_barras))
+            it_cod.setData(Qt.UserRole, p)
+            it_cod.setTextAlignment(Qt.AlignCenter)
+            self.tabla.setItem(i, 0, it_cod)
+            self.tabla.setItem(i, 1, QTableWidgetItem(str(p.descripcion)))
+            st = f"{_formatear_cantidad(p.stock_actual)} {p.unidad_medida or ''}".strip()
+            it_stock = QTableWidgetItem(st)
+            it_stock.setTextAlignment(Qt.AlignCenter)
+            self.tabla.setItem(i, 2, it_stock)
+            it_precio = QTableWidgetItem(f"{p.precio_venta_bs:.2f}")
+            it_precio.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            self.tabla.setItem(i, 3, it_precio)
+
+    def _confirmar(self):
+        row = self.tabla.currentRow()
+        if row < 0 and self.tabla.rowCount() > 0:
+            row = 0
+        if row < 0:
+            return
+        prod = self.tabla.item(row, 0).data(Qt.UserRole)
+        if prod is not None:
+            self.producto_seleccionado = prod
+            self.accept()
+
+
+# ══════════════════════════════════════════════════════════════════════════════
 #  DIÁLOGO DE COBRO PROFESIONAL (ESTILO CAJA REGISTRADORA)
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -3151,14 +3243,34 @@ class POSWidget(QWidget):
         if not producto and codigo != codigo_limpio:
             producto = self.session.query(Producto).filter_by(codigo_barras=codigo, activo=True).first()
 
-        if not producto:
-            # Intentar buscar por descripción exacta si no es numérico
-            producto = self.session.query(Producto).filter(
-                Producto.descripcion.ilike(f"%{codigo}%"),
-                Producto.activo == True
-            ).first()
+        if producto is None:
+            # El código no existe: no agregar automáticamente el primer producto
+            # cuya descripción lo contenga. Mostrar las coincidencias para
+            # elegir una o rechazar el escaneo (#16).
+            coincidencias = (
+                self.session.query(Producto)
+                .filter(
+                    Producto.descripcion.ilike(f"%{codigo}%"),
+                    Producto.activo == True,
+                )
+                .order_by(Producto.descripcion, Producto.id)
+                .limit(30)
+                .all()
+            )
+            if coincidencias:
+                producto = self._elegir_producto_escaneado(coincidencias, codigo)
+                if producto is None:
+                    self._set_status(
+                        f"⚠ Escaneo cancelado: no se agregó ningún producto para '{codigo}'.",
+                        "warning",
+                    )
+                    self.input_barcode.clear()
+                    self._restaurar_foco_barcode()
+                    return
 
-        if not producto:
+        if producto is not None:
+            self._agregar_producto(producto, cantidad=cantidad)
+        else:
             self._set_status(f"⚠ Producto '{codigo}' no encontrado en catálogo.", "warning")
             es_admin = self.usuario.es_admin()
             if es_admin and len(codigo_limpio) >= 4:
@@ -3180,11 +3292,15 @@ class POSWidget(QWidget):
                         if nuevo_prod:
                             self._agregar_producto(nuevo_prod, cantidad=cantidad)
                             self._set_status(f"✓ Registrado y agregado: {nuevo_prod.descripcion}", "success")
-        else:
-            self._agregar_producto(producto, cantidad=cantidad)
 
         self.input_barcode.clear()
         self._restaurar_foco_barcode()
+
+    def _elegir_producto_escaneado(self, coincidencias, codigo: str) -> Producto | None:
+        dlg = SeleccionarProductoEscaneadoDialog(coincidencias, codigo, parent=self)
+        if dlg.exec() == QDialog.Accepted:
+            return dlg.producto_seleccionado
+        return None
 
     def _agregar_producto(self, producto: Producto, cantidad: Decimal = Decimal("1")):
         try:
