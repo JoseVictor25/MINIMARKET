@@ -605,3 +605,76 @@ def test_pdf_compras_encabezados_y_estados_no_se_parten_a_mitad_de_palabra():
         assert stringWidth(estado, "Helvetica", fuente) + padding <= ancho_estado + 0.01, (
             f"El estado {estado} no cabe en la columna Estado"
         )
+
+
+def _texto_contenido_pdf(ruta: str) -> str:
+    """Extrae el texto de los streams del PDF generado por ReportLab."""
+    import base64
+    import re
+    import zlib
+    from pathlib import Path
+
+    data = Path(ruta).read_bytes()
+    partes = []
+    for m in re.finditer(rb"stream\n(.*?)endstream", data, re.S):
+        raw = m.group(1).strip()
+        contenido = None
+        for decodificar in (
+            lambda r: zlib.decompress(base64.a85decode(r, adobe=True)),
+            zlib.decompress,
+            lambda r: r,
+        ):
+            try:
+                contenido = decodificar(raw)
+                break
+            except Exception:
+                continue
+        if contenido:
+            partes.append(contenido.decode("latin-1"))
+    return "\n".join(partes)
+
+
+def test_compras_anuladas_no_suman_en_el_total_invertido(entorno, tmp_path):
+    """El PDF y el Excel listan la compra anulada, pero no la suman al total invertido."""
+    from services import export_service
+
+    session = entorno["session"]
+    item = lambda precio: [{
+        "producto": entorno["producto"],
+        "presentacion": entorno["caja"],
+        "cantidad": Decimal("1"),
+        "precio_unitario_bs": Decimal(precio),
+    }]
+    compra_ok = registrar_compra(
+        session, entorno["admin"], entorno["proveedor"], "F-TOT-001", item("190.00"),
+    )
+    compra_anulada = registrar_compra(
+        session, entorno["admin"], entorno["proveedor"], "F-TOT-002", item("200.00"),
+    )
+    compra_anulada.estado = Compra.ESTADO_ANULADA
+    compra_anulada.motivo_anulacion = "Error de ingreso"
+    session.commit()
+
+    compras = [compra_ok, compra_anulada]
+    assert sum((c.total_bs for c in compras), Decimal("0.00")) == Decimal("390.00")
+    assert export_service._total_compras_completadas(compras) == Decimal("190.00")
+
+    ruta_pdf = str(tmp_path / "compras_anulada.pdf")
+    exportar_compras_pdf(compras, ruta_pdf, "Prueba")
+    texto = _texto_contenido_pdf(ruta_pdf)
+    assert "TOTAL INVERTIDO EN COMPRAS" in texto
+    assert "Bs 190.00" in texto
+    assert "390.00" not in texto
+    # La compra anulada sigue apareciendo en el listado con su estado.
+    assert "ANULADA" in texto
+    assert "F-TOT-002" in texto
+
+    ruta_xlsx = str(tmp_path / "compras_anulada.xlsx")
+    exportar_compras_excel(compras, ruta_xlsx, "Prueba")
+    if export_service.HAS_OPENPYXL:
+        import openpyxl
+        ws = openpyxl.load_workbook(ruta_xlsx).active
+        assert ws["B4"].value == "Bs 190.00"
+        assert float(ws.cell(row=ws.max_row, column=11).value) == 190.0
+        estados = {str(ws.cell(row=fila, column=12).value).upper() for fila in (7, 8)}
+        assert estados == {"COMPLETADA", "ANULADA"}

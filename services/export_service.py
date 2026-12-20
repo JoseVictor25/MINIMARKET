@@ -154,6 +154,18 @@ def _filas_reporte_compras(compras: Sequence[Compra]) -> list[dict]:
     return filas
 
 
+def _total_compras_completadas(compras: Sequence[Compra]) -> Decimal:
+    """Total invertido: suma solo las compras completadas (las anuladas se listan pero no suman)."""
+    return sum(
+        (
+            c.total_bs
+            for c in compras
+            if getattr(c, "estado", Compra.ESTADO_COMPLETADA) == Compra.ESTADO_COMPLETADA
+        ),
+        Decimal("0.00"),
+    )
+
+
 def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str: str = "") -> str:
     """Genera un archivo Excel profesional (.xlsx o .csv compatible) con las líneas de compra."""
     filas = _filas_reporte_compras(compras)
@@ -182,7 +194,7 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
                     f"{r['total_linea']:.2f}",
                     str(r["estado"]).upper(),
                 ])
-            tot = sum((c.total_bs for c in compras), Decimal("0.00"))
+            tot = _total_compras_completadas(compras)
             writer.writerow(["TOTAL:", "", "", "", "", "", "", "", "", "", f"{tot:.2f}", ""])
         return filepath
 
@@ -228,7 +240,7 @@ def exportar_compras_excel(compras: Sequence[Compra], filepath: str, periodo_str
     ws["A2"].alignment = Alignment(vertical="center")
 
     # ── Tarjetas Resumen ─────────────────────────────────────────────────────
-    total_monto = sum((c.total_bs for c in compras), Decimal("0.00"))
+    total_monto = _total_compras_completadas(compras)
     total_cant = len(compras)
 
     ws["A4"] = "Total Compras:"
@@ -410,7 +422,7 @@ def exportar_compras_pdf(compras: Sequence[Compra], filepath: str, periodo_str: 
     elements.append(Spacer(1, 4 * mm))
 
     # ── Tarjetas Resumen (KPIs) ───────────────────────────────────────────────
-    total_monto = sum((c.total_bs for c in compras), Decimal("0.00"))
+    total_monto = _total_compras_completadas(compras)
     total_cant = len(compras)
 
     kpi_data = [
