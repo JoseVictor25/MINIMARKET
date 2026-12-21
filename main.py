@@ -38,6 +38,15 @@ def inicializar_base_o_mostrar_error(parent=None) -> bool:
         return False
 
 
+def asegurar_cambio_password_inicial(usuario) -> bool:
+    """Exige cambiar la contraseña inicial, también en el auto-login."""
+    if not getattr(usuario, "debe_cambiar_password", False):
+        return True
+    from ui.cambiar_password_dialog import solicitar_cambio_password_inicial
+
+    return solicitar_cambio_password_inicial(usuario)
+
+
 def main():
     # ── Soporte de pantallas de alta densidad ────────────────────────────────
     # Debe configurarse ANTES de crear QApplication. Permite que la interfaz se
@@ -106,6 +115,15 @@ def main():
             usuario = login.usuario_autenticado
             if not usuario:
                 break
+
+        # Si la cuenta aún usa la contraseña inicial (incluido el auto-login
+        # con --user/--rol), no se permite entrar sin cambiarla.
+        if not asegurar_cambio_password_inicial(usuario):
+            logger.info(
+                "No se inició la sesión de '%s': no se cambió la contraseña inicial.",
+                getattr(usuario, "username", "?"),
+            )
+            break
 
         # Abrir ventana principal con el usuario autenticado, siempre maximizada
         ventana = MainWindow(usuario)

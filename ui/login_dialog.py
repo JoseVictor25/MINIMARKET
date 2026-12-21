@@ -353,6 +353,7 @@ class LoginDialog(QDialog):
             return
 
         session = SessionLocal()
+        usuario = None
         try:
             try:
                 usuario = autenticar_usuario(session, username, password)
@@ -375,16 +376,31 @@ class LoginDialog(QDialog):
                 return
 
             if usuario:
-                self.usuario_autenticado = usuario
                 session.expunge(usuario)
-                self.accept()
-            else:
-                self._show_error("✖  Usuario o contraseña incorrectos.")
-                self.input_pass.clear()
-                self.input_pass.setFocus()
-                self._shake()
         finally:
             session.close()
+
+        if usuario:
+            if getattr(usuario, "debe_cambiar_password", False):
+                from ui.cambiar_password_dialog import solicitar_cambio_password_inicial
+
+                if not solicitar_cambio_password_inicial(
+                    usuario, self, session_factory=SessionLocal
+                ):
+                    self._show_error(
+                        "✖  Debe cambiar la contraseña inicial para ingresar."
+                    )
+                    self.input_pass.clear()
+                    self.input_pass.setFocus()
+                    self._shake()
+                    return
+            self.usuario_autenticado = usuario
+            self.accept()
+        else:
+            self._show_error("✖  Usuario o contraseña incorrectos.")
+            self.input_pass.clear()
+            self.input_pass.setFocus()
+            self._shake()
 
     def _show_error(self, msg: str):
         self.lbl_error.setText(msg)

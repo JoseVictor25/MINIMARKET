@@ -4,14 +4,9 @@ Sistema de escritorio portable desarrollado en Python + PyQt5 + SQLite para gest
 
 **Compatible con: Windows 7, 8, 8.1, 10 y 11 (32 y 64 bits)**
 
-## Credenciales por defecto
+## Primer inicio de sesión
 
-| Campo | Valor |
-|---|---|
-| Usuario | `admin` |
-| Contraseña | `admin123` |
-
-> ⚠️ **Cambiar la contraseña del administrador tras el primer inicio.**
+El primer inicio crea el usuario admin con una contraseña inicial; el sistema obliga a cambiarla al ingresar.
 
 ---
 

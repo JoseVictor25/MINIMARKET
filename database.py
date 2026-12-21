@@ -8,12 +8,13 @@ database.py – Motor SQLite + SQLAlchemy.
 from contextlib import contextmanager
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
+import hashlib
 import re
 
 from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
-from config import DB_PATH
+from config import DB_PATH, DEFAULT_ADMIN_PASSWORD
 from services.log_service import obtener_logger
 
 logger = obtener_logger("database")
@@ -75,6 +76,10 @@ _COLUMNAS_VENTAS = (
 )
 _COLUMNAS_USUARIOS = (
     ("qr_imagen", "ALTER TABLE usuarios ADD COLUMN qr_imagen VARCHAR(500)"),
+    (
+        "debe_cambiar_password",
+        "ALTER TABLE usuarios ADD COLUMN debe_cambiar_password BOOLEAN NOT NULL DEFAULT 0",
+    ),
 )
 _COLUMNAS_SESIONES_CAJA = (
     ("observacion_cierre", "ALTER TABLE sesiones_caja ADD COLUMN observacion_cierre VARCHAR(300)"),
@@ -367,9 +372,28 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
 
         if _tabla_existe(conn, "usuarios"):
             columnas_usuarios = _columnas_tabla(conn, "usuarios")
+            agregar_flag_password = "debe_cambiar_password" not in columnas_usuarios
             for col, sql in _COLUMNAS_USUARIOS:
                 if col not in columnas_usuarios:
                     conn.execute(text(sql))
+            # Al agregar la columna en una base existente, solo se marca como
+            # pendiente de cambio a quien conserve el hash de la contraseña
+            # inicial por defecto. El resto queda en 0.
+            if agregar_flag_password and "password_hash" in columnas_usuarios:
+                hash_inicial = hashlib.sha256(
+                    DEFAULT_ADMIN_PASSWORD.encode("utf-8")
+                ).hexdigest()
+                resultado = conn.execute(
+                    text(
+                        "UPDATE usuarios SET debe_cambiar_password = 1 "
+                        "WHERE LOWER(password_hash) = :hash_inicial"
+                    ),
+                    {"hash_inicial": hash_inicial},
+                )
+                logger.info(
+                    "Usuarios marcados para cambio de contraseña inicial: %s",
+                    max(int(resultado.rowcount or 0), 0),
+                )
 
         if _tabla_existe(conn, "sesiones_caja"):
             columnas_caja = _columnas_tabla(conn, "sesiones_caja")
@@ -538,18 +562,18 @@ def _seed(session):
     """Inserta registros mínimos para arrancar el sistema."""
     from models.usuario import Usuario
     from models.categoria import Categoria
-    import hashlib
 
     try:
-        # Usuario admin por defecto
+        # Usuario admin por defecto: hash PBKDF2 y cambio obligatorio al ingresar
         if not session.query(Usuario).first():
             admin = Usuario(
                 username="admin",
-                password_hash=hashlib.sha256(b"admin123").hexdigest(),
                 nombre_completo="Administrador",
                 rol="admin",
                 activo=True,
+                debe_cambiar_password=True,
             )
+            admin.set_password(DEFAULT_ADMIN_PASSWORD)
             session.add(admin)
 
         # Categorías predeterminadas para Mini Market

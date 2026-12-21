@@ -99,5 +99,8 @@ PAGE_SIZE = 200
 REDONDEO_PRECIO_SUGERIDO = Decimal("0.50")
 
 # ── Seguridad ────────────────────────────────────────────────────────────────
+# Iteraciones de PBKDF2-SHA256 usadas para almacenar las contraseñas.
+PBKDF2_ITERACIONES = 600_000
+
 # Contraseña por defecto del primer usuario admin (cambiar tras primer inicio)
 DEFAULT_ADMIN_PASSWORD = "admin123"

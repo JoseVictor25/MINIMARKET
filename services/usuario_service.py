@@ -12,7 +12,10 @@ from typing import Dict, List
 
 from sqlalchemy.orm import Session
 
+import config
 from models.usuario import Usuario
+
+MIN_PASSWORD_LENGTH = 8
 
 
 class UsernameAmbiguoError(Exception):
@@ -81,7 +84,49 @@ def autenticar_usuario(
         raise UsernameAmbiguoError(candidatos)
 
     usuario = candidatos[0]
-    return usuario if usuario.verificar_password(password) else None
+    if not usuario.verificar_password(password):
+        return None
+
+    # Migración perezosa: solo en el primer inicio de sesión correcto con un
+    # hash SHA-256 antiguo se reescribe a PBKDF2, dentro de esta transacción.
+    if usuario.requiere_migracion_password():
+        usuario.set_password(password)
+        session.commit()
+    return usuario
+
+
+def validar_password_nueva(
+    usuario: Usuario,
+    nueva: str,
+    confirmacion: str | None = None,
+) -> None:
+    """Valida una contraseña nueva según las reglas de seguridad."""
+    nueva = nueva or ""
+    if len(nueva) < MIN_PASSWORD_LENGTH:
+        raise ValueError(
+            f"La nueva contraseña debe tener al menos {MIN_PASSWORD_LENGTH} caracteres."
+        )
+    if confirmacion is None:
+        raise ValueError("Debe confirmar la nueva contraseña.")
+    if nueva != confirmacion:
+        raise ValueError("Las contraseñas no coinciden.")
+    if nueva == config.DEFAULT_ADMIN_PASSWORD:
+        raise ValueError("La nueva contraseña no puede ser la contraseña inicial.")
+    if usuario is not None and usuario.verificar_password(nueva):
+        raise ValueError("La nueva contraseña debe ser distinta de la actual.")
+
+
+def cambiar_password_usuario(
+    session: Session,
+    usuario: Usuario,
+    nueva: str,
+    confirmacion: str | None = None,
+) -> None:
+    """Valida y establece la contraseña nueva; el llamador hace commit."""
+    validar_password_nueva(usuario, nueva, confirmacion)
+    usuario.set_password(nueva)
+    usuario.debe_cambiar_password = False
+    session.flush()
 
 
 def usuario_unico_por_username(session: Session, username: str) -> Usuario | None:
