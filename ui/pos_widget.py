@@ -28,12 +28,14 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtGui import QKeySequence, QFont, QColor, QStandardItemModel, QStandardItem, QPixmap, QIcon, QPainter, QBrush
 
 from sqlalchemy import func, or_
+from sqlalchemy.orm import joinedload, selectinload
 
 from database import SessionLocal, get_session
 from models.producto import Producto
 from models.cliente import Cliente
 from models.usuario import Usuario
 from models.caja import SesionCaja
+from models.venta import Venta, DetalleVenta
 from services.venta_service import registrar_venta, StockInsuficienteError
 from services.inventario_service import validar_cantidad_positiva
 from services.ticket_service import generar_ticket_pdf
@@ -73,6 +75,30 @@ COL_ACCIONES    = 7
 
 # Máximo de sugerencias que devuelve el autocompletado del POS (punto 9).
 AUTOCOMPLETE_LIMIT = 20
+
+
+def generar_ticket_pdf_de_venta(venta_id: int) -> Path | None:
+    """Genera el ticket PDF de una venta ya confirmada usando una sesión nueva.
+
+    Se llama siempre después del commit de la venta: un fallo al abrir la
+    sesión o al escribir el PDF no puede deshacer la venta registrada.
+    """
+    with get_session() as session:
+        venta = (
+            session.query(Venta)
+            .options(
+                joinedload(Venta.usuario),
+                joinedload(Venta.cliente),
+                selectinload(Venta.detalles).joinedload(DetalleVenta.producto),
+            )
+            .filter(Venta.id == venta_id)
+            .one_or_none()
+        )
+        if venta is None:
+            raise RuntimeError(
+                f"La venta #{venta_id} no existe; no se puede generar su ticket."
+            )
+        return generar_ticket_pdf(venta)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -406,6 +432,7 @@ class CobrarDialog(QDialog):
         self.metodo_pago = "efectivo"
         self.venta_registrada = None
         self.pdf_path = None
+        self.ticket_error = None
         self.venta_confirmada = False
         self._confirmando = False
         self._comprobante_temp_path: str | None = None
@@ -1909,25 +1936,8 @@ class CobrarDialog(QDialog):
                     monto_efectivo_bs=self.monto_efectivo if metodo == "mixto" else None,
                 )
 
-                # Generar Ticket PDF
-                pdf_ruta = None
-                try:
-                    tx.flush()
-                    for d in venta.detalles:
-                        _ = d.producto
-                    _ = venta.usuario
-                    if venta.cliente_id:
-                        _ = venta.cliente
-                    pdf_ruta = generar_ticket_pdf(venta)
-                except Exception:
-                    logger.exception(
-                        "No se pudo generar el ticket PDF de la venta #%s.",
-                        getattr(venta, "numero_transaccion", "?"),
-                    )
-
                 cli_nombre = getattr(self.cliente, "razon_social", "Público General") if self.cliente else "Público General"
-                self.pdf_path = pdf_ruta
-                self.venta_registrada = {
+                venta_confirmada_info = {
                     "venta_id": venta.id,
                     "numero": venta.numero_transaccion,
                     "total": venta.total_bs,
@@ -1945,9 +1955,21 @@ class CobrarDialog(QDialog):
                     "comprobante_pago": comp_pago,
                 }
 
-            # El commit ocurrió al salir del bloque get_session()
+            # El commit ocurrió al salir del bloque get_session(). Recién ahora
+            # se genera el ticket: si falla, la venta ya quedó registrada.
+            self.venta_registrada = venta_confirmada_info
             self.venta_confirmada = True
             self._confirmando = False
+            self.pdf_path = None
+            self.ticket_error = None
+            try:
+                self.pdf_path = generar_ticket_pdf_de_venta(venta_confirmada_info["venta_id"])
+            except Exception as exc:
+                logger.exception(
+                    "No se pudo generar el ticket PDF de la venta #%s; la venta quedó registrada.",
+                    venta_confirmada_info["numero"],
+                )
+                self.ticket_error = str(exc)
             self.accept()
 
         except StockInsuficienteError as e:
@@ -1994,10 +2016,17 @@ class CobroExitosoDialog(QDialog):
     ¡No desaparece automáticamente!
     """
 
-    def __init__(self, venta_info: dict, pdf_path: Path | None = None, parent=None):
+    def __init__(
+        self,
+        venta_info: dict,
+        pdf_path: Path | None = None,
+        parent=None,
+        ticket_error: str | None = None,
+    ):
         super().__init__(parent)
         self.venta_info = venta_info
         self.pdf_path = pdf_path
+        self.ticket_error = ticket_error
         self.setWindowTitle("✓ Venta Completada – Caja Mini Market")
         # Ventana compacta: la información esencial cabe sin ocupar toda la
         # pantalla en laptops de 1280×720 lógicos.
@@ -2274,48 +2303,97 @@ class CobroExitosoDialog(QDialog):
         card_scroll.setWidget(card)
         lay.addWidget(card_scroll, 1)
 
+        # Aviso de ticket pendiente: la venta ya quedó registrada, pero el PDF
+        # falló. Se ofrece reintentar sin volver a cobrar.
+        self.box_error_ticket = QFrame()
+        self.box_error_ticket.setObjectName("error_ticket_box")
+        self.box_error_ticket.setStyleSheet(f"""
+            QFrame#error_ticket_box {{
+                background: rgba(245, 158, 11, 0.14);
+                border: 1px solid rgba(245, 158, 11, 0.45);
+                border-radius: 10px;
+            }}
+            QLabel {{
+                border: none;
+                background: transparent;
+                color: {PALETTE['text_primary']};
+            }}
+        """)
+        et_lay = QVBoxLayout(self.box_error_ticket)
+        et_lay.setContentsMargins(12, 10, 12, 10)
+        et_lay.setSpacing(6)
+        lbl_et = QLabel(
+            "⚠ La venta quedó registrada, pero no se pudo generar el ticket PDF."
+        )
+        lbl_et.setWordWrap(True)
+        lbl_et.setStyleSheet(f"color: {PALETTE['warning']}; font-size: 13px; font-weight: bold;")
+        et_lay.addWidget(lbl_et)
+        self.lbl_error_ticket = QLabel(self.ticket_error or "")
+        self.lbl_error_ticket.setWordWrap(True)
+        self.lbl_error_ticket.setStyleSheet(f"color: {PALETTE['text_secondary']}; font-size: 11px;")
+        et_lay.addWidget(self.lbl_error_ticket)
+        self.btn_reintentar_ticket = QPushButton("🔄  Reintentar generar ticket")
+        self.btn_reintentar_ticket.setFixedHeight(38)
+        self.btn_reintentar_ticket.setStyleSheet(f"""
+            QPushButton {{
+                background: {PALETTE['bg_hover']};
+                color: {PALETTE['accent']};
+                border: none;
+                border-radius: 10px;
+                font-size: 14px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {PALETTE['accent']};
+                color: white;
+            }}
+        """)
+        self.btn_reintentar_ticket.clicked.connect(self._reintentar_ticket)
+        et_lay.addWidget(self.btn_reintentar_ticket)
+        lay.addWidget(self.box_error_ticket)
+
         # Botones de Acción
         actions_lay = QVBoxLayout()
         actions_lay.setSpacing(8)
 
-        if self.pdf_path:
-            btn_ticket = QPushButton("🖨️  Ver / Imprimir Ticket PDF")
-            btn_ticket.setFixedHeight(40)
-            btn_ticket.setStyleSheet(f"""
-                QPushButton {{
-                    background: {PALETTE['bg_hover']};
-                    color: {PALETTE['accent']};
-                    border: none;
-                    border-radius: 10px;
-                    font-size: 14px;
-                    font-weight: bold;
-                }}
-                QPushButton:hover {{
-                    background: {PALETTE['accent']};
-                    color: white;
-                }}
-            """)
-            btn_ticket.clicked.connect(self._abrir_ticket)
-            actions_lay.addWidget(btn_ticket)
+        self.btn_ticket = QPushButton("🖨️  Ver / Imprimir Ticket PDF")
+        self.btn_ticket.setFixedHeight(40)
+        self.btn_ticket.setStyleSheet(f"""
+            QPushButton {{
+                background: {PALETTE['bg_hover']};
+                color: {PALETTE['accent']};
+                border: none;
+                border-radius: 10px;
+                font-size: 14px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {PALETTE['accent']};
+                color: white;
+            }}
+        """)
+        self.btn_ticket.clicked.connect(self._abrir_ticket)
+        actions_lay.addWidget(self.btn_ticket)
 
-            btn_imprimir = QPushButton("🖨  Imprimir Ticket")
-            btn_imprimir.setFixedHeight(40)
-            btn_imprimir.setStyleSheet(f"""
-                QPushButton {{
-                    background: {PALETTE['bg_hover']};
-                    color: {PALETTE['success']};
-                    border: none;
-                    border-radius: 10px;
-                    font-size: 14px;
-                    font-weight: bold;
-                }}
-                QPushButton:hover {{
-                    background: {PALETTE['success']};
-                    color: white;
-                }}
-            """)
-            btn_imprimir.clicked.connect(self._imprimir_ticket)
-            actions_lay.addWidget(btn_imprimir)
+        self.btn_imprimir = QPushButton("🖨  Imprimir Ticket")
+        self.btn_imprimir.setFixedHeight(40)
+        self.btn_imprimir.setStyleSheet(f"""
+            QPushButton {{
+                background: {PALETTE['bg_hover']};
+                color: {PALETTE['success']};
+                border: none;
+                border-radius: 10px;
+                font-size: 14px;
+                font-weight: bold;
+            }}
+            QPushButton:hover {{
+                background: {PALETTE['success']};
+                color: white;
+            }}
+        """)
+        self.btn_imprimir.clicked.connect(self._imprimir_ticket)
+        actions_lay.addWidget(self.btn_imprimir)
+        self._actualizar_estado_ticket()
 
         self.btn_siguiente = QPushButton("➡️  Siguiente Venta  [Enter]")
         self.btn_siguiente.setFixedHeight(44)
@@ -2339,6 +2417,49 @@ class CobroExitosoDialog(QDialog):
 
         QTimer.singleShot(100, self.btn_siguiente.setFocus)
 
+    def _actualizar_estado_ticket(self):
+        """Muestra los botones de ticket o el aviso de reintento según el estado."""
+        if self.pdf_path:
+            self.btn_ticket.show()
+            self.btn_imprimir.show()
+            self.box_error_ticket.hide()
+        elif self.ticket_error:
+            self.btn_ticket.hide()
+            self.btn_imprimir.hide()
+            self.lbl_error_ticket.setText(self.ticket_error)
+            self.box_error_ticket.show()
+        else:
+            self.btn_ticket.hide()
+            self.btn_imprimir.hide()
+            self.box_error_ticket.hide()
+
+    def _reintentar_ticket(self):
+        """Regenera el comprobante PDF de una venta ya registrada."""
+        venta_id = self.venta_info.get("venta_id")
+        if not venta_id:
+            QMessageBox.warning(
+                self, "Ticket",
+                "La venta quedó registrada, pero no se pudo identificar para generar el ticket.",
+            )
+            return
+        try:
+            self.pdf_path = generar_ticket_pdf_de_venta(venta_id)
+            self.ticket_error = None
+            self._actualizar_estado_ticket()
+            self.btn_ticket.setFocus()
+        except Exception as e:
+            logger.exception(
+                "Reintento fallido al generar el ticket PDF de la venta #%s.",
+                self.venta_info.get("numero", "?"),
+            )
+            self.ticket_error = str(e)
+            self._actualizar_estado_ticket()
+            QMessageBox.warning(
+                self, "Ticket",
+                "La venta sigue registrada, pero no se pudo generar el ticket PDF:\n"
+                f"{e}\n\nPuede reintentar nuevamente con el botón «Reintentar generar ticket».",
+            )
+
     def _abrir_ticket(self):
         if self.pdf_path and Path(self.pdf_path).exists():
             try:
@@ -2349,6 +2470,8 @@ class CobroExitosoDialog(QDialog):
                     self.pdf_path, e,
                 )
                 QMessageBox.information(self, "Ticket", f"Archivo generado en:\n{self.pdf_path}")
+        elif self.ticket_error:
+            self._reintentar_ticket()
         else:
             QMessageBox.warning(self, "Ticket", "El archivo de ticket no se encuentra disponible.")
 
@@ -2362,17 +2485,28 @@ class CobroExitosoDialog(QDialog):
         if not venta_id:
             QMessageBox.warning(self, "Ticket", "No se pudo identificar la venta para imprimir.")
             return
-        try:
-            with get_session() as session:
-                venta = session.get(Venta, venta_id)
-                if not venta:
-                    QMessageBox.warning(self, "Ticket", "La venta ya no existe en la base de datos.")
+        while True:
+            try:
+                with get_session() as session:
+                    venta = session.get(Venta, venta_id)
+                    if not venta:
+                        QMessageBox.warning(self, "Ticket", "La venta ya no existe en la base de datos.")
+                        return
+                    layout = construir_layout_ticket(venta)
+                imprimir_layout(layout, self)
+                return
+            except Exception as e:
+                logger.exception("No se pudo imprimir el ticket de la venta %s.", venta_id)
+                boton = QMessageBox.critical(
+                    self,
+                    "Error de impresión",
+                    "La venta sigue registrada, pero no se pudo imprimir el ticket:\n"
+                    f"{e}\n\n¿Desea reintentar la impresión?",
+                    QMessageBox.Retry | QMessageBox.Close,
+                    QMessageBox.Retry,
+                )
+                if boton != QMessageBox.Retry:
                     return
-                layout = construir_layout_ticket(venta)
-            imprimir_layout(layout, self)
-        except Exception as e:
-            logger.exception("No se pudo imprimir el ticket de la venta %s.", venta_id)
-            QMessageBox.critical(self, "Error de impresión", f"No se pudo imprimir el ticket:\n{e}")
 
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space, Qt.Key_Escape):
@@ -3938,6 +4072,16 @@ class POSWidget(QWidget):
             if dlg.exec() == QDialog.Accepted:
                 v_info = dlg.venta_registrada
                 pdf_path = dlg.pdf_path
+                ticket_error = getattr(dlg, "ticket_error", None)
+                if ticket_error:
+                    logger.warning(
+                        "Venta #%s registrada sin ticket PDF inicial: %s",
+                        v_info.get("numero", "?"), ticket_error,
+                    )
+                    mostrar_aviso_secundario(
+                        self,
+                        "La venta se registró, pero no se pudo generar el ticket PDF.",
+                    )
                 try:
                     self.session.expire_all()
                 except Exception:
@@ -3955,9 +4099,14 @@ class POSWidget(QWidget):
                 exito_dlg = CobroExitosoDialog(
                     venta_info=v_info,
                     pdf_path=pdf_path,
-                    parent=self
+                    parent=self,
+                    ticket_error=ticket_error,
                 )
                 exito_dlg.exec()
+
+                # Si el usuario reintentó y consiguió el ticket, conservar la ruta.
+                pdf_path = getattr(exito_dlg, "pdf_path", pdf_path)
+                ticket_error = getattr(exito_dlg, "ticket_error", ticket_error)
 
                 # Guardar en memoria y actualizar bloque persistente de última venta
                 self._ultima_venta = v_info
@@ -3967,7 +4116,13 @@ class POSWidget(QWidget):
                 # Limpiar carrito para el siguiente cliente
                 self._limpiar_items()
                 self._actualizar_autocompletado()
-                self._set_status("✓ Caja lista para el siguiente cliente.", "success")
+                if ticket_error:
+                    self._set_status(
+                        "⚠ Venta registrada; el ticket PDF quedó pendiente.",
+                        "warning",
+                    )
+                else:
+                    self._set_status("✓ Caja lista para el siguiente cliente.", "success")
         except Exception as e:
             logger.exception("Error inesperado al procesar el cobro.")
             QMessageBox.critical(
@@ -3994,6 +4149,8 @@ class POSWidget(QWidget):
         self.lbl_uv_info.setStyleSheet("color: #e2e8f0; font-size: 14px; background: transparent; border: none;")
         if self._ultimo_ticket_pdf:
             self.btn_reimprimir_ticket.show()
+        else:
+            self.btn_reimprimir_ticket.hide()
 
     def _reimprimir_ultimo_ticket(self):
         if self._ultimo_ticket_pdf and Path(self._ultimo_ticket_pdf).exists():
@@ -4005,8 +4162,32 @@ class POSWidget(QWidget):
                     self._ultimo_ticket_pdf, e,
                 )
                 QMessageBox.information(self, "Ticket", f"Ruta del ticket:\n{self._ultimo_ticket_pdf}")
-        else:
+            return
+        # Si el ticket de la última venta falló, se puede regenerar ahora.
+        venta_id = (self._ultima_venta or {}).get("venta_id")
+        if not venta_id:
             QMessageBox.warning(self, "Ticket", "El ticket no se encuentra disponible.")
+            return
+        try:
+            self._ultimo_ticket_pdf = generar_ticket_pdf_de_venta(venta_id)
+        except Exception as e:
+            logger.exception(
+                "No se pudo regenerar el ticket de la última venta #%s.",
+                (self._ultima_venta or {}).get("numero", "?"),
+            )
+            boton = QMessageBox.critical(
+                self,
+                "Ticket",
+                "La venta sigue registrada, pero no se pudo generar el ticket PDF:\n"
+                f"{e}\n\n¿Desea reintentar?",
+                QMessageBox.Retry | QMessageBox.Close,
+                QMessageBox.Retry,
+            )
+            if boton == QMessageBox.Retry:
+                self._reimprimir_ultimo_ticket()
+            return
+        self._actualizar_bloque_ultima_venta()
+        self._reimprimir_ultimo_ticket()
 
     def _limpiar_venta(self):
         if self._items:
