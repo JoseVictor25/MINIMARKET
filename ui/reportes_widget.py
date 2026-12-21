@@ -23,8 +23,11 @@ from PyQt5.QtGui import QFont, QColor
 from database import SessionLocal, get_session
 from models.usuario import Usuario
 from config import CURRENCY, APP_NAME
+from services.log_service import obtener_logger
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
 from ui.trabajo_async import ControladorTrabajo
+
+logger = obtener_logger("ui.reportes")
 from services.reporte_service import (
     obtener_metricas_generales,
     obtener_ventas_cronologicas,
@@ -649,13 +652,18 @@ class ReportesWidget(QWidget):
             if pdf_ruta and Path(pdf_ruta).exists():
                 try:
                     os.startfile(str(pdf_ruta))
-                except Exception:
+                except Exception as e:
+                    logger.warning(
+                        "No se pudo abrir automáticamente el informe PDF '%s': %s",
+                        pdf_ruta, e,
+                    )
                     QMessageBox.information(
                         self, "Informe PDF",
                         f"Informe generado exitosamente en:\n{pdf_ruta}",
                     )
 
         def al_error(error):
+            logger.error("No se pudo generar el informe PDF: %s", error)
             QMessageBox.critical(
                 self, "Error al Generar PDF",
                 f"No se pudo generar el informe:\n{error}",
@@ -702,10 +710,18 @@ class ReportesWidget(QWidget):
             if resp == QMessageBox.Yes:
                 try:
                     os.startfile(str(archivo))
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(
+                        "No se pudo abrir automáticamente el Excel exportado '%s': %s",
+                        archivo, e,
+                    )
+                    QMessageBox.information(
+                        self, "Exportación Excel",
+                        f"Archivo exportado exitosamente en:\n{archivo}",
+                    )
 
         def al_error(error):
+            logger.error("No se pudo exportar a Excel: %s", error)
             if isinstance(error, PermissionError):
                 QMessageBox.critical(
                     self, "Error de permisos",

@@ -30,6 +30,9 @@ from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from config import APP_NAME, CURRENCY
 from models.producto import Producto
 from services.export_service import NumberedCanvas, _cantidad_texto, _texto_pdf
+from services.log_service import obtener_logger
+
+logger = obtener_logger("inventario_reportes_service")
 
 
 def _num(valor, decimales: int = 2) -> str:
@@ -37,6 +40,7 @@ def _num(valor, decimales: int = 2) -> str:
     try:
         return f"{Decimal(str(valor)):,.{decimales}f}"
     except Exception:
+        logger.warning("Valor no numérico en reporte de inventario (%r); se usa texto.", valor)
         return str(valor)
 
 

@@ -17,6 +17,9 @@ from reportlab.pdfgen import canvas
 
 from config import APP_NAME, CURRENCY
 from models.venta import Venta
+from services.log_service import obtener_logger
+
+logger = obtener_logger("ticket_service")
 
 
 # Ancho de papel térmico 80 mm. El área imprimible real suele ser 72 mm.
@@ -360,7 +363,7 @@ def respaldar_base_de_datos(db_path: Path, destino_dir: Path | None = None) -> P
         try:
             destino.unlink(missing_ok=True)
         except OSError:
-            pass
+            logger.exception("No se pudo limpiar el respaldo incompleto '%s'.", destino)
         raise
     finally:
         conexion_origen.close()

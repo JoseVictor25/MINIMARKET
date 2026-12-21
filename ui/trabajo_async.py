@@ -14,6 +14,10 @@ from PyQt5.QtWidgets import (
     QDialog, QLabel, QProgressBar, QPushButton, QVBoxLayout, QWidget,
 )
 
+from services.log_service import obtener_logger
+
+logger = obtener_logger("ui.trabajo_async")
+
 # Mantiene vivos a los hilos aunque su widget se cierre mientras trabajan.
 _TRABAJADORES_VIVOS: set["TrabajadorTarea"] = set()
 
@@ -42,6 +46,7 @@ class TrabajadorTarea(QThread):
             else:
                 resultado = self._tarea()
         except Exception as exc:
+            logger.exception("La tarea en segundo plano finalizó con error.")
             self.error.emit(exc)
         else:
             self.exito.emit(resultado)
@@ -164,6 +169,7 @@ class ControladorTrabajo(QObject):
                 boton.setEnabled(estaba_habilitado)
             except RuntimeError:
                 # El botón pertenece a un widget ya destruido.
+                logger.debug("Se omitió un botón de un widget ya destruido.", exc_info=True)
                 continue
         self._botones_estado = []
 

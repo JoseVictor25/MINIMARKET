@@ -35,7 +35,10 @@ from services.caja_service import (
 from services.print_service import imprimir_layout
 from services.ticket_service import respaldar_automatico
 from config import CURRENCY, APP_NAME
+from services.log_service import obtener_logger
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
+
+logger = obtener_logger("ui.caja_dialog")
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1110,7 +1113,7 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
             y = disp.y() + (disp.height() - alto) // 2
             self.move(max(disp.x(), x), max(disp.y(), y))
         except Exception:
-            pass
+            logger.debug("No se pudo ajustar el diálogo de caja a la pantalla.", exc_info=True)
 
     def _cargar_datos(self):
         with get_session() as session:
@@ -1474,6 +1477,7 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
         try:
             monto_fisico = Decimal(txt) if txt else Decimal("0.00")
         except Exception:
+            logger.warning("Monto físico no numérico en el arqueo (%r); se usa 0.00.", txt)
             monto_fisico = Decimal("0.00")
 
         esperado = self.resumen.get("total_efectivo_esperado", Decimal("0.00"))
@@ -1522,11 +1526,15 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
             if pdf_path and Path(pdf_path).exists():
                 try:
                     os.startfile(str(pdf_path))
-                except Exception:
+                except Exception as e:
+                    logger.warning(
+                        "No se pudo abrir automáticamente el arqueo '%s': %s", pdf_path, e
+                    )
                     QMessageBox.information(self, "Ticket Generado", f"Archivo generado en:\n{pdf_path}")
             else:
                 QMessageBox.warning(self, "Aviso", "No se pudo generar el archivo de ticket.")
         except Exception as e:
+            logger.exception("Error al generar el reporte de arqueo de caja.")
             QMessageBox.critical(self, "Error", f"Error al generar reporte de arqueo:\n{e}")
 
     def _imprimir_arqueo_directo(self):
@@ -1539,6 +1547,7 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
                 )
             imprimir_layout(layout, self)
         except Exception as e:
+            logger.exception("No se pudo imprimir el arqueo de caja.")
             QMessageBox.critical(self, "Error de impresión", f"No se pudo imprimir el arqueo:\n{e}")
 
     def _confirmar_cierre(self):
@@ -1547,6 +1556,9 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
         try:
             monto_fisico = Decimal(txt_fisico) if txt_fisico else Decimal("0.00")
         except Exception:
+            logger.warning(
+                "Monto físico no numérico al cerrar caja (%r); se usa 0.00.", txt_fisico
+            )
             monto_fisico = Decimal("0.00")
 
         esperado = self.resumen.get("total_efectivo_esperado", Decimal("0.00"))
@@ -1591,14 +1603,18 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
                 respaldo_path = respaldar_automatico()
                 respaldo_msg = f"• Respaldo automático: {respaldo_path.name}"
             except Exception as e:
+                logger.exception("No se pudo crear el respaldo automático al cerrar caja.")
                 respaldo_msg = f"• Advertencia: no se pudo crear el respaldo automático ({e})."
 
             # Abrir comprobante
             if pdf_path and Path(pdf_path).exists():
                 try:
                     os.startfile(str(pdf_path))
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(
+                        "No se pudo abrir automáticamente el comprobante de cierre '%s': %s",
+                        pdf_path, e,
+                    )
 
             QMessageBox.information(
                 self,
@@ -1612,5 +1628,6 @@ class CierreCajaDialog(_BotonesCaja, QDialog):
             )
             self.accept()
         except Exception as e:
+            logger.exception("No se pudo cerrar la caja.")
             QMessageBox.critical(self, "Error al Cerrar Caja", f"No se pudo cerrar la caja:\n{e}")
 

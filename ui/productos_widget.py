@@ -25,9 +25,13 @@ from models.presentacion import Presentacion, UNIDAD
 from models.categoria import Categoria
 from models.ajuste_inventario import AjusteInventario
 from config import CURRENCY, PAGE_SIZE
+from services.log_service import obtener_logger
+from ui.avisos import mostrar_aviso_secundario
 from ui.styles import PALETTE, normalizar_botones, igualar_fila
 from services.barcode_service import normalizar_codigo_barras, consultar_producto_online
 from services.inventario_service import ajustar_stock
+
+logger = obtener_logger("ui.productos")
 
 
 class ReconocimientoBarcodeWorker(QThread):
@@ -704,7 +708,7 @@ class ProductoDialog(QDialog):
         try:
             QApplication.beep()
         except Exception:
-            pass
+            logger.debug("No se pudo emitir el aviso sonoro del lector de códigos.", exc_info=True)
 
         # 1. Verificar si ya existe en la base de datos local
         existente = self.session.query(Producto).filter_by(codigo_barras=codigo).first()
@@ -1192,7 +1196,10 @@ class ProductosWidget(QWidget):
         try:
             self.session.expire_all()
         except Exception:
-            pass
+            logger.exception("No se pudo refrescar la sesión de productos.")
+            mostrar_aviso_secundario(
+                self, "No se pudo refrescar la sesión de productos; el detalle quedó en el registro."
+            )
         self._cargar_productos(self.input_buscar.text())
 
     def _build_ui(self):

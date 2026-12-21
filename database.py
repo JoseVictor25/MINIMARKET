@@ -14,6 +14,9 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import DeclarativeBase, sessionmaker
 
 from config import DB_PATH
+from services.log_service import obtener_logger
+
+logger = obtener_logger("database")
 
 
 # ── Motor ─────────────────────────────────────────────────────────────────────
@@ -296,7 +299,9 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
         from services.ticket_service import respaldar_base_de_datos
 
         destino = Path(backup_dir) if backup_dir is not None else Path(BACKUPS_DIR)
+        logger.info("Migración pendiente: creando respaldo previo en %s", destino)
         respaldo = respaldar_base_de_datos(db_path, destino)
+        logger.info("Respaldo previo creado en %s", respaldo)
 
     with target_engine.begin() as conn:
         if _tabla_existe(conn, "ventas"):
@@ -343,6 +348,12 @@ def _migrar_esquema(target_engine, db_path: Path | None = None,
                             )
                         )
                     except InvalidOperation:
+                        logger.warning(
+                            "No se pudo interpretar el desglose de pago mixto de la "
+                            "venta #%s; se asigna todo a efectivo.",
+                            venta_id,
+                            exc_info=True,
+                        )
                         qr_c = 0
                         efectivo_c = int(total_c or 0)
                 conn.execute(
@@ -565,5 +576,7 @@ def _seed(session):
         session.commit()
     except Exception:
         session.rollback()
+        logger.exception("No se pudieron insertar los datos iniciales de la base.")
+        raise
     finally:
         session.close()

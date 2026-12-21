@@ -836,14 +836,12 @@ def _crear_delegate_calendario():
                 painter.setFont(QFont('Segoe UI', 10, QFont.Normal))
 
                 is_outside = False
-                try:
+                if text.strip().isdigit():
                     day_num = int(text)
                     if r == 1 and day_num > 20:
                         is_outside = True
                     elif r >= 5 and day_num < 15:
                         is_outside = True
-                except ValueError:
-                    pass
 
                 if is_outside:
                     painter.setPen(QColor('#475569'))

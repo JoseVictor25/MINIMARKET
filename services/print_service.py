@@ -9,7 +9,10 @@ from __future__ import annotations
 
 from reportlab.lib.units import mm
 
+from services.log_service import obtener_logger
 from services.ticket_service import TicketLayout
+
+logger = obtener_logger("print_service")
 
 
 def imprimir_layout(layout: TicketLayout, parent=None, ancho_mm: float = 80.0) -> bool:
@@ -34,7 +37,7 @@ def imprimir_layout(layout: TicketLayout, parent=None, ancho_mm: float = 80.0) -
     try:
         printer.setResolution(203)  # resolución típica de impresoras térmicas
     except Exception:
-        pass
+        logger.exception("No se pudo fijar la resolución de 203 ppp; se usa la predeterminada.")
 
     page_size = QPageSize(
         QSizeF(ancho_mm, altura_mm),
@@ -64,6 +67,7 @@ def imprimir_layout(layout: TicketLayout, parent=None, ancho_mm: float = 80.0) -
         dpi = float(printer.resolution() or 203)
         layout.dibujar_qt(painter, dpi)
     except Exception:
+        logger.exception("Error al enviar el ticket a la impresora.")
         QMessageBox.critical(parent, "No se pudo imprimir",
                              "Ocurrió un problema al enviar el ticket. Revise la impresora e inténtelo de nuevo.")
         return False

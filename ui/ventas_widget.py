@@ -31,9 +31,13 @@ from services.ticket_service import generar_ticket_pdf, construir_layout_ticket
 from services.print_service import imprimir_layout
 from services.export_service import exportar_ventas_excel, exportar_ventas_pdf
 from config import CURRENCY, APP_NAME, PAGE_SIZE
+from services.log_service import obtener_logger
+from ui.avisos import mostrar_aviso_secundario
 from ui.styles import PALETTE, configurar_calendario_elegante, normalizar_botones, igualar_fila
 from ui.qr_dialog import VisualizadorImagenDialog
 from ui.trabajo_async import ControladorTrabajo
+
+logger = obtener_logger("ui.ventas")
 
 
 def _query_ventas_filtradas_sql(session, params: dict, columnas=None):
@@ -148,6 +152,10 @@ class DetalleVentaDialog(QDialog):
             try:
                 editor = v.editado_por.username if getattr(v, "editado_por", None) else None
             except Exception:
+                logger.warning(
+                    "No se pudo leer el usuario que editó la venta #%s.",
+                    getattr(v, "id", "?"), exc_info=True,
+                )
                 editor = None
             if not editor:
                 editor = f"ID {v.editado_por_id}" if getattr(v, "editado_por_id", None) else "administrador"
@@ -165,6 +173,10 @@ class DetalleVentaDialog(QDialog):
             try:
                 anulador = v.anulado_por.username if getattr(v, "anulado_por", None) else None
             except Exception:
+                logger.warning(
+                    "No se pudo leer el usuario que anuló la venta #%s.",
+                    getattr(v, "id", "?"), exc_info=True,
+                )
                 anulador = None
             if not anulador:
                 anulador = f"ID {v.anulado_por_id}" if getattr(v, "anulado_por_id", None) else "administrador"
@@ -357,7 +369,10 @@ class VentasWidget(QWidget):
         try:
             self.session.expire_all()
         except Exception:
-            pass
+            logger.exception("No se pudo refrescar la sesión de ventas.")
+            mostrar_aviso_secundario(
+                self, "No se pudo refrescar la sesión de ventas; el detalle quedó en el registro."
+            )
         self._cargar_ventas()
 
     def _build_ui(self):

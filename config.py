@@ -27,6 +27,7 @@ DB_PATH:  Path = BASE_DIR / "minimarket.db"
 QR_DIR:   Path = BASE_DIR / "qrs"
 COMPROBANTES_DIR: Path = BASE_DIR / "comprobantes"
 BACKUPS_DIR: Path = BASE_DIR / "respaldos"
+LOGS_DIR: Path = BASE_DIR / "logs"
 
 # Garantizar existencia de carpetas de almacenamiento
 QR_DIR.mkdir(parents=True, exist_ok=True)

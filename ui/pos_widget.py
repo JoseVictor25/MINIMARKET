@@ -44,7 +44,11 @@ from ui.caja_dialog import AperturaCajaDialog, CierreCajaDialog
 from ui.qr_dialog import GestionQRDialog, VisualizadorImagenDialog
 from config import CURRENCY, APP_NAME, QR_DIR, PAGE_SIZE
 from ui.styles import PALETTE, normalizar_botones, configurar_boton, igualar_fila
+from ui.avisos import mostrar_aviso_secundario
 from services.barcode_service import normalizar_codigo_barras
+from services.log_service import obtener_logger
+
+logger = obtener_logger("ui.pos")
 
 
 def _formatear_cantidad(valor) -> str:
@@ -434,7 +438,7 @@ class CobrarDialog(QDialog):
             y = disp.y() + max(0, (disp.height() - alto) // 2)
             self.move(max(disp.x(), x), max(disp.y(), y))
         except Exception:
-            pass
+            logger.debug("No se pudo ajustar el diálogo de cobro a la pantalla.", exc_info=True)
 
     def showEvent(self, event):
         super().showEvent(event)
@@ -448,7 +452,10 @@ class CobrarDialog(QDialog):
                 handle.screenChanged.connect(self._ajustar_a_pantalla)
                 self._pantalla_conectada = True
             except Exception:
-                pass
+                logger.debug(
+                    "No se pudo conectar el cambio de pantalla del diálogo de cobro.",
+                    exc_info=True,
+                )
         self._ajustar_a_pantalla()
 
     def _build_ui(self):
@@ -1475,7 +1482,10 @@ class CobrarDialog(QDialog):
                 if u:
                     return u.qr_imagen
         except Exception:
-            pass
+            logger.exception(
+                "No se pudo leer el QR del usuario %s; se usa el valor en memoria.",
+                self.usuario_id,
+            )
         return getattr(self.usuario, "qr_imagen", None)
 
     def _refrescar_panel_qr(self):
@@ -1556,7 +1566,7 @@ class CobrarDialog(QDialog):
         try:
             QApplication.beep()
         except Exception:
-            pass
+            logger.debug("No se pudo emitir el aviso sonoro de pago confirmado.", exc_info=True)
 
         self.btn_confirmar.setEnabled(True)
         self.btn_confirmar.setFocus()
@@ -1666,6 +1676,7 @@ class CobrarDialog(QDialog):
         try:
             actual = Decimal(texto) if texto else Decimal("0")
         except Exception:
+            logger.warning("Monto recibido no numérico en cobro (%r); se usa 0.", texto)
             actual = Decimal("0")
         self.input_monto.setText(f"{actual + Decimal(str(valor)):.2f}")
 
@@ -1680,6 +1691,7 @@ class CobrarDialog(QDialog):
         try:
             recibido = Decimal(texto) if texto else Decimal("0")
         except Exception:
+            logger.warning("Monto recibido no numérico en cobro (%r); se usa 0.", texto)
             recibido = Decimal("0")
 
         self.monto_recibido = recibido
@@ -1712,6 +1724,7 @@ class CobrarDialog(QDialog):
         try:
             m_qr = Decimal(t_qr) if t_qr else Decimal("0.00")
         except Exception:
+            logger.warning("Monto QR no numérico en pago mixto (%r); se usa 0.", t_qr)
             m_qr = Decimal("0.00")
         restante = max(Decimal("0.00"), self.total - m_qr)
         self.input_mixto_efectivo.setText(f"{restante:.2f}")
@@ -1725,6 +1738,7 @@ class CobrarDialog(QDialog):
         try:
             m_qr = Decimal(t_qr) if t_qr else Decimal("0.00")
         except Exception:
+            logger.warning("Monto QR no numérico en pago mixto (%r); se usa 0.", t_qr)
             m_qr = Decimal("0.00")
         if m_qr < 0:
             m_qr = Decimal("0.00")
@@ -1747,6 +1761,7 @@ class CobrarDialog(QDialog):
         try:
             ef_rec = Decimal(t_ef) if t_ef else Decimal("0.00")
         except Exception:
+            logger.warning("Monto de efectivo no numérico en pago mixto (%r); se usa 0.", t_ef)
             ef_rec = Decimal("0.00")
         self.efectivo_recibido = ef_rec
 
@@ -1816,6 +1831,7 @@ class CobrarDialog(QDialog):
                 try:
                     comp_pago = guardar_comprobante_pago(self._comprobante_temp_path, prefijo="qr")
                 except Exception:
+                    logger.exception("No se pudo guardar el comprobante de pago QR.")
                     comp_pago = None
             if ref_pago:
                 observacion = f"Pago QR verificado. Ref: {ref_pago}"
@@ -1848,6 +1864,7 @@ class CobrarDialog(QDialog):
                 try:
                     comp_pago = guardar_comprobante_pago(self._mixto_comprobante_temp_path, prefijo="mixto")
                 except Exception:
+                    logger.exception("No se pudo guardar el comprobante de pago mixto.")
                     comp_pago = None
             observacion = (
                 f"Pago Mixto: QR Bs {self.monto_qr:.2f} + Efectivo Bs {self.monto_efectivo:.2f}"
@@ -1903,7 +1920,10 @@ class CobrarDialog(QDialog):
                         _ = venta.cliente
                     pdf_ruta = generar_ticket_pdf(venta)
                 except Exception:
-                    pass
+                    logger.exception(
+                        "No se pudo generar el ticket PDF de la venta #%s.",
+                        getattr(venta, "numero_transaccion", "?"),
+                    )
 
                 cli_nombre = getattr(self.cliente, "razon_social", "Público General") if self.cliente else "Público General"
                 self.pdf_path = pdf_ruta
@@ -1947,6 +1967,7 @@ class CobrarDialog(QDialog):
             self.lbl_error.show()
             QMessageBox.warning(self, "Stock insuficiente", mensaje)
         except Exception as e:
+            logger.exception("Error al registrar la venta en el diálogo de cobro.")
             self._confirmando = False
             self.btn_confirmar.setEnabled(True)
             self.lbl_error.setText(f"Error al registrar venta: {e}")
@@ -2002,7 +2023,10 @@ class CobroExitosoDialog(QDialog):
             y = disp.y() + max(0, (disp.height() - alto) // 2)
             self.move(max(disp.x(), x), max(disp.y(), y))
         except Exception:
-            pass
+            logger.debug(
+                "No se pudo ajustar la pantalla de venta completada al monitor.",
+                exc_info=True,
+            )
 
     def _build_ui(self):
         lay = QVBoxLayout(self)
@@ -2320,6 +2344,10 @@ class CobroExitosoDialog(QDialog):
             try:
                 os.startfile(str(self.pdf_path))
             except Exception as e:
+                logger.warning(
+                    "No se pudo abrir automáticamente el ticket '%s': %s",
+                    self.pdf_path, e,
+                )
                 QMessageBox.information(self, "Ticket", f"Archivo generado en:\n{self.pdf_path}")
         else:
             QMessageBox.warning(self, "Ticket", "El archivo de ticket no se encuentra disponible.")
@@ -2343,6 +2371,7 @@ class CobroExitosoDialog(QDialog):
                 layout = construir_layout_ticket(venta)
             imprimir_layout(layout, self)
         except Exception as e:
+            logger.exception("No se pudo imprimir el ticket de la venta %s.", venta_id)
             QMessageBox.critical(self, "Error de impresión", f"No se pudo imprimir el ticket:\n{e}")
 
     def keyPressEvent(self, event):
@@ -3216,7 +3245,10 @@ class POSWidget(QWidget):
                 if cant_par > 0:
                     cantidad = cant_par
             except Exception:
-                pass
+                logger.warning(
+                    "Cantidad con formato inválido en el autocompletado (%r); se usa 1.",
+                    partes[0],
+                )
 
         self._agregar_producto(producto, cantidad=cantidad)
         QTimer.singleShot(10, self.input_barcode.clear)
@@ -3248,7 +3280,10 @@ class POSWidget(QWidget):
                     cantidad = cant_par
                     codigo = partes[1].strip()
             except Exception:
-                pass
+                logger.warning(
+                    "Cantidad con formato inválido al escanear (%r); se usa 1.",
+                    partes[0],
+                )
 
         codigo_limpio = normalizar_codigo_barras(codigo)
         producto = self.session.query(Producto).filter_by(codigo_barras=codigo_limpio, activo=True).first()
@@ -3673,6 +3708,10 @@ class POSWidget(QWidget):
                     self._caja_activa_monto_inicial = Decimal("0.00")
                     self._sesion_caja_activa = None
         except Exception:
+            logger.exception("No se pudo verificar la sesión de caja activa del POS.")
+            mostrar_aviso_secundario(
+                self, "No se pudo verificar la caja activa; revise el registro."
+            )
             self._caja_activa_id = None
             self._sesion_caja_activa = None
 
@@ -3797,7 +3836,8 @@ class POSWidget(QWidget):
                     tiene_qr = (resolver_ruta(u.qr_imagen) is not None)
                     self.usuario.qr_imagen = u.qr_imagen
         except Exception:
-            pass
+            logger.exception("No se pudo actualizar el estado del QR del usuario.")
+            mostrar_aviso_secundario(self, "No se pudo actualizar el estado del código QR.")
 
         if tiene_qr:
             self.btn_mi_qr.setText("Mi QR ✓")
@@ -3854,7 +3894,10 @@ class POSWidget(QWidget):
         try:
             self.session.expire_all()
         except Exception:
-            pass
+            logger.exception("No se pudo refrescar la sesión del POS.")
+            mostrar_aviso_secundario(
+                self, "No se pudo refrescar la sesión del POS; el detalle quedó en el registro."
+            )
         self._verificar_caja_activa()
         self._actualizar_badge_qr()
         self._actualizar_autocompletado()
@@ -3898,7 +3941,10 @@ class POSWidget(QWidget):
                 try:
                     self.session.expire_all()
                 except Exception:
-                    pass
+                    logger.exception("No se pudo refrescar la sesión tras la venta.")
+                    mostrar_aviso_secundario(
+                        self, "La venta se registró, pero no se pudo refrescar la sesión."
+                    )
 
                 # Notificar al MainWindow solo después del commit exitoso
                 if getattr(dlg, "venta_confirmada", False):
@@ -3923,8 +3969,7 @@ class POSWidget(QWidget):
                 self._actualizar_autocompletado()
                 self._set_status("✓ Caja lista para el siguiente cliente.", "success")
         except Exception as e:
-            import traceback
-            traceback.print_exc()
+            logger.exception("Error inesperado al procesar el cobro.")
             QMessageBox.critical(
                 self,
                 "Error en Cobro",
@@ -3955,6 +4000,10 @@ class POSWidget(QWidget):
             try:
                 os.startfile(str(self._ultimo_ticket_pdf))
             except Exception as e:
+                logger.warning(
+                    "No se pudo abrir automáticamente el último ticket '%s': %s",
+                    self._ultimo_ticket_pdf, e,
+                )
                 QMessageBox.information(self, "Ticket", f"Ruta del ticket:\n{self._ultimo_ticket_pdf}")
         else:
             QMessageBox.warning(self, "Ticket", "El ticket no se encuentra disponible.")

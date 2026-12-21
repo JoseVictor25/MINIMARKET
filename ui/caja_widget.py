@@ -32,7 +32,10 @@ from ui.caja_dialog import (
     MovimientosCajaDialog,
 )
 from config import CURRENCY
+from services.log_service import obtener_logger
 from ui.styles import PALETTE, normalizar_botones
+
+logger = obtener_logger("ui.caja_widget")
 
 
 class CajaWidget(QWidget):
@@ -439,6 +442,10 @@ class CajaWidget(QWidget):
                     v_efec = f"{res['ventas_efectivo']:.2f}"
                     v_tot = f"{res['total_ventas']:.2f}"
                 except Exception:
+                    logger.exception(
+                        "No se pudo calcular el resumen de la sesión de caja #%s.",
+                        s.id,
+                    )
                     v_efec = "-"
                     v_tot = "-"
 
@@ -514,9 +521,14 @@ class CajaWidget(QWidget):
             if pdf_path and Path(pdf_path).exists():
                 try:
                     os.startfile(str(pdf_path))
-                except Exception:
+                except Exception as e:
+                    logger.warning(
+                        "No se pudo abrir automáticamente el arqueo '%s': %s",
+                        pdf_path, e,
+                    )
                     QMessageBox.information(self, "Ticket Generado", f"Archivo en:\n{pdf_path}")
         except Exception as e:
+            logger.exception("Error al generar el arqueo de caja.")
             QMessageBox.critical(self, "Error", f"Error al generar arqueo:\n{e}")
 
     def _ver_ticket_seleccionado(self):

@@ -20,8 +20,12 @@ from models.usuario import Usuario
 from services.ticket_service import respaldar_base_de_datos, respaldar_automatico
 from services.inventario_service import productos_con_stock_bajo, contar_productos_stock_bajo
 from database import SessionLocal
+from services.log_service import obtener_logger
+from ui.avisos import mostrar_aviso_secundario
 from ui.styles import PALETTE, normalizar_botones, igualar_fila
 from ui.trabajo_async import ControladorTrabajo
+
+logger = obtener_logger("ui.main_window")
 
 # Widgets de cada sección
 from ui.pos_widget       import POSWidget
@@ -527,7 +531,10 @@ class MainWindow(QMainWindow):
                         lambda operacion, origen=clave: self._on_datos_actualizados(origen, operacion)
                     )
                 except Exception:
-                    pass
+                    logger.exception(
+                        "No se pudo conectar la señal de actualización del módulo '%s'.",
+                        clave,
+                    )
 
     def _on_datos_actualizados(self, origen: str, operacion: str):
         """
@@ -567,14 +574,24 @@ class MainWindow(QMainWindow):
                     widget.actualizar()
             except Exception:
                 # Un módulo no visible no debe romper la operación ya confirmada.
-                pass
+                logger.exception(
+                    "No se pudo refrescar el módulo '%s' tras la operación '%s'.",
+                    clave, operacion,
+                )
+                mostrar_aviso_secundario(
+                    self,
+                    f"No se pudo actualizar el módulo '{clave}'; el detalle quedó en el registro.",
+                )
 
         # Las alertas de stock se recalculan de inmediato, sin esperar el timer de 60 s.
         if operacion in ("venta", "anulacion", "compra", "ajuste", "producto"):
             try:
                 self._verificar_alertas()
             except Exception:
-                pass
+                logger.exception("No se pudieron recalcular las alertas de stock.")
+                mostrar_aviso_secundario(
+                    self, "No se pudieron recalcular las alertas de stock."
+                )
 
     def _cambiar_seccion(self, index: int):
         if not self._claves or index < 0 or index >= len(self._claves):
@@ -586,7 +603,12 @@ class MainWindow(QMainWindow):
             try:
                 widget.actualizar()
             except Exception:
-                pass
+                logger.exception(
+                    "No se pudo actualizar el módulo '%s' al cambiar de sección.", clave
+                )
+                mostrar_aviso_secundario(
+                    self, f"No se pudo actualizar el módulo '{clave}'."
+                )
 
     def _iniciar_alertas_timer(self):
         """Revisa alertas de stock cada 60 segundos."""
@@ -606,8 +628,12 @@ class MainWindow(QMainWindow):
             else:
                 self.lbl_alertas.setText("")
         except Exception:
-            # Un fallo de lectura no debe interrumpir una operación ya confirmada.
-            pass
+            # Un fallo de lectura no debe interrumpir una operación ya confirmada,
+            # pero queda registrado y visible en la barra de estado.
+            logger.exception("No se pudieron consultar las alertas de stock.")
+            mostrar_aviso_secundario(
+                self, "No se pudieron consultar las alertas de stock."
+            )
         finally:
             session.close()
 
@@ -669,13 +695,14 @@ class MainWindow(QMainWindow):
                 try:
                     w.close()
                 except Exception:
-                    pass
+                    logger.exception("Error al cerrar el módulo '%s'.", w)
 
         # Respaldo automático al cerrar la aplicación (usa la API de SQLite,
         # por lo que incluye los cambios pendientes en el WAL).
         try:
             respaldar_automatico()
         except Exception as e:
+            logger.exception("No se pudo crear el respaldo automático al cerrar.")
             if self.isVisible():
                 QMessageBox.warning(
                     self,

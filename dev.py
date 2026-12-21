@@ -29,6 +29,10 @@ IGNORE_DIRS = {
 
 import shutil
 
+from services.log_service import obtener_logger
+
+logger = obtener_logger("dev")
+
 MIRROR_PATHS = [
     Path(r"c:\Users\Jose\Desktop\MINIMARKET"),
     Path(r"c:\Users\Jose\Desktop\SISTEMA MINI\MINIMARKET\MINIMARKET"),
@@ -42,7 +46,7 @@ def _obtener_raices_monitoreadas(raiz: Path) -> list[Path]:
             if m.exists() and mr not in raices:
                 raices.append(mr)
         except Exception:
-            pass
+            logger.debug("No se pudo resolver la carpeta espejo %s.", m, exc_info=True)
     return raices
 
 
@@ -58,7 +62,7 @@ def obtener_archivos_monitoreados(raices: list[Path]) -> dict[str, float]:
                     try:
                         archivos[str(p.resolve())] = p.stat().st_mtime
                     except (OSError, FileNotFoundError):
-                        pass
+                        logger.debug("No se pudo leer el archivo %s.", p, exc_info=True)
     return archivos
 
 
@@ -75,10 +79,11 @@ def matar_proceso(proc: subprocess.Popen | None):
                 stderr=subprocess.DEVNULL
             )
     except Exception:
+        logger.warning("Falló taskkill para el proceso %s; se intenta proc.kill().", proc.pid, exc_info=True)
         try:
             proc.kill()
         except Exception:
-            pass
+            logger.exception("No se pudo terminar el proceso hijo %s.", proc.pid)
 
 
 def main():
@@ -98,7 +103,7 @@ def main():
             sys.stdout.reconfigure(encoding="utf-8", errors="replace")
             sys.stderr.reconfigure(encoding="utf-8", errors="replace")
         except Exception:
-            pass
+            logger.warning("No se pudo configurar la salida UTF-8 de la consola.", exc_info=True)
 
     raices = _obtener_raices_monitoreadas(raiz)
 
@@ -152,12 +157,9 @@ def main():
                 cambiado_p = Path(archivo_cambiado).resolve()
                 raiz_origen = None
                 for r in raices:
-                    try:
-                        cambiado_p.relative_to(r)
+                    if cambiado_p.is_relative_to(r):
                         raiz_origen = r
                         break
-                    except ValueError:
-                        pass
 
                 if raiz_origen:
                     rel_path = cambiado_p.relative_to(raiz_origen)
@@ -168,7 +170,10 @@ def main():
                                 dest.parent.mkdir(parents=True, exist_ok=True)
                                 shutil.copy2(cambiado_p, dest)
                             except Exception:
-                                pass
+                                logger.warning(
+                                    "No se pudo sincronizar '%s' con la carpeta espejo '%s'.",
+                                    rel_path, r, exc_info=True,
+                                )
                     nombre_rel = str(rel_path)
                 else:
                     nombre_rel = os.path.basename(archivo_cambiado)

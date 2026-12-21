@@ -11,6 +11,10 @@ import re
 import urllib.request
 from typing import TypedDict
 
+from services.log_service import obtener_logger
+
+logger = obtener_logger("barcode_service")
+
 
 class DatosProductoOnline(TypedDict, total=False):
     descripcion: str
@@ -131,7 +135,11 @@ def consultar_producto_online(codigo: str, timeout_segundos: float = 2.5) -> Dat
                         "unidad_medida": sugerir_unidad_medida(cant),
                     }
         except Exception:
-            # Continuar con el siguiente o salir silenciosamente
+            # Se registra el fallo y se continúa con el siguiente catálogo.
+            logger.warning(
+                "No se pudo consultar el catálogo %s para el código '%s'.",
+                dominio, codigo_limpio, exc_info=True,
+            )
             continue
 
     return None

@@ -14,7 +14,9 @@ import time
 from pathlib import Path
 
 from config import BASE_DIR, QR_DIR, COMPROBANTES_DIR
+from services.log_service import obtener_logger
 
+logger = obtener_logger("archivo_service")
 
 EXTENSIONES_PERMITIDAS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -61,7 +63,10 @@ def guardar_qr_usuario(usuario_id: int, ruta_origen: str | Path) -> str:
         try:
             previo.unlink(missing_ok=True)
         except Exception:
-            pass
+            logger.exception(
+                "No se pudo eliminar el QR anterior '%s' del usuario %s.",
+                previo, usuario_id,
+            )
 
     nombre_destino = f"cajero_{usuario_id}_{int(time.time())}{suffix}"
     destino = QR_DIR / nombre_destino
@@ -78,6 +83,7 @@ def eliminar_qr_usuario(ruta_qr: str | Path | None) -> bool:
             p.unlink(missing_ok=True)
             return True
         except Exception:
+            logger.exception("No se pudo eliminar el archivo QR '%s'.", p)
             return False
     return False
 

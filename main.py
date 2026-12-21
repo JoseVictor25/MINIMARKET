@@ -9,19 +9,36 @@ Flujo:
 import sys
 
 from PyQt5.QtCore import Qt
-from PyQt5.QtWidgets import QApplication
+from PyQt5.QtWidgets import QApplication, QMessageBox
 from PyQt5.QtGui import QFont
 
 from database import init_db
+from services.log_service import obtener_logger, ruta_log
 from ui.styles import STYLESHEET
 from ui.login_dialog import LoginDialog
 from ui.main_window import MainWindow
 
+logger = obtener_logger("main")
+
+
+def inicializar_base_o_mostrar_error(parent=None) -> bool:
+    """Inicializa la base; si falla la migración, registra y avisa al usuario."""
+    try:
+        init_db()
+        return True
+    except Exception as exc:
+        logger.exception("Error al inicializar o migrar la base de datos.")
+        detalle = (
+            "No se pudo preparar la base de datos. El sistema no se iniciará "
+            "para evitar trabajar con datos incompletos.\n\n"
+            f"Detalle: {exc}\n\n"
+            f"El detalle completo quedó registrado en:\n{ruta_log()}"
+        )
+        QMessageBox.critical(parent, "Error al iniciar el sistema", detalle)
+        return False
+
 
 def main():
-    # ── Inicializar base de datos ─────────────────────────────────────────────
-    init_db()
-
     # ── Soporte de pantallas de alta densidad ────────────────────────────────
     # Debe configurarse ANTES de crear QApplication. Permite que la interfaz se
     # adapte a escalados de Windows (100 %, 125 %, 150 %, etc.) sin recortes.
@@ -37,6 +54,12 @@ def main():
     app.setApplicationName("Mini Market POS")
     app.setApplicationVersion("1.0.0")
     app.setQuitOnLastWindowClosed(False)
+
+    # ── Inicializar base de datos ─────────────────────────────────────────────
+    # Se hace después de crear QApplication para poder mostrar un mensaje claro
+    # al usuario si una migración falla.
+    if not inicializar_base_o_mostrar_error():
+        sys.exit(1)
 
     # Tipografía global
     font = QFont("Segoe UI", 10)

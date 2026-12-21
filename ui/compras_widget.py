@@ -37,8 +37,12 @@ from services.compra_service import (
 )
 from services.export_service import exportar_compras_excel, exportar_compras_pdf
 from config import CURRENCY, APP_NAME, PAGE_SIZE, REDONDEO_PRECIO_SUGERIDO
+from services.log_service import obtener_logger
+from ui.avisos import mostrar_aviso_secundario
 from ui.styles import PALETTE, BUTTON_METRICS, configurar_calendario_elegante, normalizar_botones, igualar_fila
 from ui.trabajo_async import ControladorTrabajo
+
+logger = obtener_logger("ui.compras")
 
 
 def _query_compras_filtradas_sql(session, params: dict, columnas=None):
@@ -100,6 +104,7 @@ def _a_decimal(valor, por_defecto: str = "0") -> Decimal:
     try:
         return Decimal(str(valor))
     except Exception:
+        logger.warning("Valor no numérico en compras (%r); se usa %s.", valor, por_defecto)
         return Decimal(por_defecto)
 
 
@@ -139,6 +144,7 @@ def _es_presentacion_unidad(presentacion) -> bool:
     try:
         factor = int(getattr(presentacion, "unidades_por_presentacion", 1) or 1)
     except Exception:
+        logger.warning("Presentación con factor inválido (%r); se usa 1.", presentacion)
         factor = 1
     return nombre == UNIDAD.lower() and factor == 1
 
@@ -147,6 +153,7 @@ def _factor_presentacion(presentacion) -> int:
     try:
         factor = int(getattr(presentacion, "unidades_por_presentacion", 1) or 1)
     except Exception:
+        logger.warning("Presentación con factor inválido (%r); se usa 1.", presentacion)
         factor = 1
     return factor if factor > 0 else 1
 
@@ -679,6 +686,10 @@ class NuevaCompraDialog(QDialog):
                 .all()
             )
         except Exception:
+            logger.exception(
+                "No se pudieron consultar las presentaciones del producto %s.",
+                getattr(prod, "id", "?"),
+            )
             lista = []
         if not lista:
             relacionadas = getattr(prod, "presentaciones", None)
@@ -744,6 +755,10 @@ class NuevaCompraDialog(QDialog):
             try:
                 valor = getattr(prod, atributo, None)
             except Exception:
+                logger.warning(
+                    "No se pudo leer '%s' del producto %s.",
+                    atributo, getattr(prod, "id", "?"), exc_info=True,
+                )
                 valor = None
             if valor is not None:
                 return _a_decimal(valor)
@@ -762,6 +777,7 @@ class NuevaCompraDialog(QDialog):
         try:
             valor = Decimal(limpio)
         except Exception:
+            logger.warning("Costo ingresado no numérico (%r); se ignora.", texto)
             return None
         if not valor.is_finite() or valor <= 0:
             return None
@@ -1374,6 +1390,10 @@ class DetalleCompraDialog(QDialog):
             try:
                 anulador = c.anulado_por.username if getattr(c, "anulado_por", None) else None
             except Exception:
+                logger.warning(
+                    "No se pudo leer el usuario que anuló la compra #%s.",
+                    getattr(c, "id", "?"), exc_info=True,
+                )
                 anulador = None
             if not anulador:
                 anulador = f"ID {c.anulado_por_id}" if getattr(c, "anulado_por_id", None) else "administrador"
@@ -1499,7 +1519,10 @@ class ComprasWidget(QWidget):
         try:
             self.session.expire_all()
         except Exception:
-            pass
+            logger.exception("No se pudo refrescar la sesión de compras.")
+            mostrar_aviso_secundario(
+                self, "No se pudo refrescar la sesión de compras; el detalle quedó en el registro."
+            )
         self._cargar_proveedores_filtro()
         self._cargar_compras()
 
@@ -1515,7 +1538,10 @@ class ComprasWidget(QWidget):
             for p in self.session.query(Proveedor).order_by(Proveedor.razon_social).all():
                 self.combo_prov_filtro.addItem(p.razon_social, p.id)
         except Exception:
-            pass
+            logger.exception("No se pudo recargar el filtro de proveedores de compras.")
+            mostrar_aviso_secundario(
+                self, "No se pudo recargar el filtro de proveedores."
+            )
         idx = self.combo_prov_filtro.findData(actual) if actual else 0
         self.combo_prov_filtro.setCurrentIndex(max(idx, 0))
         self.combo_prov_filtro.blockSignals(False)
@@ -1687,7 +1713,7 @@ class ComprasWidget(QWidget):
             for p in self.session.query(Proveedor).order_by(Proveedor.razon_social).all():
                 self.combo_prov_filtro.addItem(p.razon_social, p.id)
         except Exception:
-            pass
+            logger.exception("No se pudieron cargar los proveedores en el filtro de compras.")
         self.combo_prov_filtro.currentIndexChanged.connect(self._cargar_desde_filtro)
         busqueda_lay.addWidget(self.combo_prov_filtro, 1)
 

@@ -54,8 +54,12 @@ from services.inventario_reportes_service import (
     exportar_inventario_pdf,
 )
 from config import CURRENCY
+from services.log_service import obtener_logger
+from ui.avisos import mostrar_aviso_secundario
 from ui.styles import PALETTE, normalizar_botones, configurar_boton, igualar_fila
 from ui.trabajo_async import ControladorTrabajo
+
+logger = obtener_logger("ui.inventario")
 
 
 def _productos_inventario_sql(session) -> list[Producto]:
@@ -346,6 +350,7 @@ class AjusteDialog(QDialog):
         except ValueError as e:
             QMessageBox.warning(self, "Validación", str(e))
         except Exception as e:
+            logger.exception("No se pudo registrar el ajuste de inventario.")
             self.session.rollback()
             QMessageBox.critical(self, "Error", f"No se pudo registrar el ajuste: {e}")
 
@@ -898,14 +903,21 @@ class InventarioWidget(QWidget):
         try:
             self.session.expire_all()
         except Exception:
-            pass
+            logger.exception("No se pudo refrescar la sesión de inventario.")
+            mostrar_aviso_secundario(
+                self, "No se pudo refrescar la sesión de inventario."
+            )
         try:
             self._cargar_categorias_combo()
             self._cargar_datos_principales()
             self._cargar_historial_ajustes()
             self._cargar_ganancias_ventas()
         except Exception as e:
-            QMessageBox.critical(self, "Error al actualizar inventario", f"Ocurrió un detalle al cargar datos: {e}")
+            logger.exception("No se pudo actualizar el módulo de inventario.")
+            mostrar_aviso_secundario(
+                self,
+                "No se pudo actualizar el inventario; el detalle quedó en el registro.",
+            )
 
     def _cargar_categorias_combo(self):
         current_cat_id = self.combo_cat.currentData()
@@ -1456,6 +1468,7 @@ class InventarioWidget(QWidget):
                 try:
                     os.startfile(path)
                 except Exception as e:
+                    logger.warning("No se pudo abrir automáticamente el exportado '%s': %s", path, e)
                     QMessageBox.warning(
                         self, "No se pudo abrir el archivo",
                         f"El archivo se generó correctamente, pero no se pudo abrir automáticamente:\n{e}",
@@ -1534,6 +1547,7 @@ class InventarioWidget(QWidget):
                 try:
                     os.startfile(path)
                 except Exception as e:
+                    logger.warning("No se pudo abrir automáticamente el exportado '%s': %s", path, e)
                     QMessageBox.warning(
                         self, "No se pudo abrir el archivo",
                         f"El archivo se generó correctamente, pero no se pudo abrir automáticamente:\n{e}",
